@@ -224,9 +224,17 @@ def _check(node_id: str) -> dict:
         "status": "pass" if sum(budgets) > 0 else "fail",
         "bytes": sum(budgets),
     }
-    if sum(budgets) > 0 and info.get("gpu_enumeration") == "failed":
-        # #108/#110: the budget is derived from system RAM because the helper could
-        # not enumerate its GPU. Say so instead of reporting a healthy-looking number.
+    if "budgets" in info and not any(budgets):
+        # No GPU reported any room. That is not a healthy helper with a small
+        # budget: nothing can be re-armed on it, and the check must say so.
+        memory.update(
+            status="fail",
+            detail="the helper reports no GPU memory at all; "
+            "no session can be re-armed",
+        )
+    elif info.get("gpu_enumeration") == "failed":
+        # #108/#110: the helper could not enumerate its GPU, so this budget is
+        # derived from system RAM. Say so instead of reporting a healthy number.
         memory.update(
             status="warn",
             detail="the helper could not enumerate its GPUs; this budget is "

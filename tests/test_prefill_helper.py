@@ -2293,6 +2293,17 @@ def test_a_helper_daemon_is_planned_with_the_room_it_keeps(monkeypatch):
     assert helper_routes._candidate(device, "/m", adapter)["layers_fit"] == 14
     assert manager_module.held_layers(adapter, "/m", info, "nvidia1") == 14
 
+    # #108/#110: a budget derived from RAM warns, but no budget at all fails.
+    # A literal pass on the second would say a helper that cannot arm anything
+    # is healthy, which is the false green this row exists to catch.
+    info["gpu_enumeration"] = "failed"
+    info["budgets"] = [41 * gib]
+    memory = helper_routes._check("n")["rows"][3]
+    assert memory["status"] == "warn" and "derived" in memory["detail"]
+    info["budgets"] = []
+    memory = helper_routes._check("n")["rows"][3]
+    assert (memory["status"], memory["gpus"], memory["bytes"]) == ("fail", 0, 0)
+
 
 # ---------------------------------------------------------------------------
 # GLM-5.3: KDA and sparse-attention layers on either side of the cut.
