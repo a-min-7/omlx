@@ -447,9 +447,7 @@ def _drive(sched, request, tokens):
     return finished["state"]
 
 
-@pytest.mark.parametrize(
-    "config", [tiny_ced(), tiny(**_ENGRAM)], ids=["ced", "engram"]
-)
+@pytest.mark.parametrize("config", [tiny_ced(), tiny(**_ENGRAM)], ids=["ced", "engram"])
 def test_scheduler_helper_prefill_matches_local(config):
     k, tokens = 2, [int(t) for t in np.random.default_rng(3).integers(3, 60, 23)]
     host = _model(config)
