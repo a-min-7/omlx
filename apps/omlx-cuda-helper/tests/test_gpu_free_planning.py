@@ -37,10 +37,15 @@ PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 # Recorded by tests/fixtures/record_prefill_contract.py in the oMLX tree, the
 # same fixture test_qwen3_5_moe.py replays.
 PLAN_FIXTURE = (
-    Path(__file__).parents[3] / "tests" / "fixtures" / "prefill_contract" / "qwen3_5_moe" / "model"
+    Path(__file__).parents[3]
+    / "tests"
+    / "fixtures"
+    / "prefill_contract"
+    / "qwen3_5_moe"
+    / "model"
 )
 
-BLOCKER = '''
+BLOCKER = """
 import importlib.abc
 import sys
 
@@ -76,9 +81,9 @@ def assert_no_attempts():
         print("mlx-attempts:", ",".join(ATTEMPTS))
         raise SystemExit(5)
     print("mlx-attempts: none")
-'''
+"""
 
-PLANNER_PROBE = BLOCKER + '''
+PLANNER_PROBE = BLOCKER + """
 assert_blocked()
 
 import importlib
@@ -91,9 +96,9 @@ for model_type in sorted(families.FAMILIES):
     print(f"planner({model_type}): {module.__name__}")
 
 assert_no_attempts()
-'''
+"""
 
-PLAN_PROBE = BLOCKER + '''
+PLAN_PROBE = BLOCKER + """
 assert_blocked()
 
 import sys
@@ -107,9 +112,9 @@ print("plan-shared:", shared)
 print("plan-sizes:", sizes)
 
 assert_no_attempts()
-'''
+"""
 
-OQH_PROBE = BLOCKER + '''
+OQH_PROBE = BLOCKER + """
 assert_blocked()
 
 import importlib
@@ -121,7 +126,7 @@ except ModuleNotFoundError as exc:
 else:
     print("oqh: FAILED, imported while mlx was blocked")
     raise SystemExit(4)
-'''
+"""
 
 
 def _blocked_name(stdout: str, label: str) -> str:
@@ -137,10 +142,14 @@ def _assert_control(stdout: str) -> None:
     # CPython reports the top-level name, so "mlx" is the expected answer and a
     # submodule name is acceptable; anything else means the block stopped
     # reaching mlx while the probe still called itself blocked.
-    assert name == "mlx" or name.startswith("mlx."), f"control blocked {name!r}, not mlx"
+    assert name == "mlx" or name.startswith(
+        "mlx."
+    ), f"control blocked {name!r}, not mlx"
 
 
-def _run(tmp_path: Path, name: str, source: str, *args: str) -> subprocess.CompletedProcess:
+def _run(
+    tmp_path: Path, name: str, source: str, *args: str
+) -> subprocess.CompletedProcess:
     script = tmp_path / f"{name}.py"
     script.write_text(source)
     env = dict(os.environ)
@@ -164,7 +173,7 @@ def test_the_blocker_blocks_a_module_that_needs_mlx(tmp_path: Path) -> None:
     # satisfy this control while proving nothing.
     assert _blocked_name(result.stdout, "oqh-blocked-by") == _blocked_name(
         result.stdout, "control-blocked"
-    ), result.stdout + result.stderr
+    ), (result.stdout + result.stderr)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -185,10 +194,16 @@ def test_every_families_planner_imports_without_mlx(tmp_path: Path) -> None:
         "qwen3_5_moe",
         "qwen4_exp",
     ):
-        assert f"planner({model_type}): omlx_cuda_helper.families.{model_type}" in result.stdout
+        assert (
+            f"planner({model_type}): omlx_cuda_helper.families.{model_type}"
+            in result.stdout
+        )
 
 
-@pytest.mark.skipif(not PLAN_FIXTURE.exists(), reason="the oMLX contract fixture is not next to this tree")
+@pytest.mark.skipif(
+    not PLAN_FIXTURE.exists(),
+    reason="the oMLX contract fixture is not next to this tree",
+)
 def test_plan_runs_without_mlx(tmp_path: Path) -> None:
     """The daemon's own call, not just the import: ``plan()`` on a real fixture."""
     result = _run(tmp_path, "plan", PLAN_PROBE, str(PLAN_FIXTURE))
