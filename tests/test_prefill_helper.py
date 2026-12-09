@@ -2343,7 +2343,12 @@ def test_only_a_model_that_gets_a_helper_has_an_adapter(tmp_path):
     # shares its adapter with a sibling gets its own instance (test below).
     assert adapter_for_model("qwen4-exp", "batched", path) is QWEN4
     qwen4_moe = adapter_for_model("qwen4_moe", "vlm", path)
-    assert qwen4_moe is not None and type(qwen4_moe) is type(QWEN4)
+    assert qwen4_moe is not None and qwen4_moe is not QWEN4
+    assert (QWEN4.model_type, qwen4_moe.model_type) == ("qwen4_exp", "qwen4_moe")
+    # The split makes the sibling's absence visible to the compatibility check.
+    exp_only = {"data_protocol": wire.PROTOCOL, "contracts": {"qwen4_exp": 1}}
+    assert "does not support" in agent.incompatible(exp_only, qwen4_moe, "helper")
+    assert agent.incompatible(exp_only, QWEN4, "helper") is None
 
 
 def test_incompatible_tests_the_model_own_family():
