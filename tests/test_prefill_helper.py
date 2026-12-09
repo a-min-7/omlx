@@ -2339,9 +2339,38 @@ def test_only_a_model_that_gets_a_helper_has_an_adapter(tmp_path):
     config = {"model_type": "qwen3_5", "omlx_oqh": {"version": 1, "tensors": {}}}
     (tmp_path / "config.json").write_text(json.dumps(config))
     assert adapter_for_model("qwen3_5", "vlm", path) is QWEN35
-    # The other families keep their adapter on every engine.
+    # The other families keep their adapter on every engine. A family that
+    # shares its adapter with a sibling gets its own instance (test below).
     assert adapter_for_model("qwen4-exp", "batched", path) is QWEN4
-    assert adapter_for_model("qwen4_moe", "vlm", path) is QWEN4
+    qwen4_moe = adapter_for_model("qwen4_moe", "vlm", path)
+    assert qwen4_moe is not None and type(qwen4_moe) is type(QWEN4)
+
+
+def test_incompatible_tests_the_model_own_family():
+    """One adapter serves qwen3_5 and qwen3_5_moe; a helper's contracts name
+    only the families it was built with, so the sibling cannot stand in."""
+    moe = adapter_for("qwen3_5_moe")
+    assert moe is not None and moe is not QWEN35
+    info = {
+        "data_protocol": wire.PROTOCOL,
+        "contracts": {"qwen3_5": QWEN35.contract},
+        "oqh_versions": {"qwen3_5": [1, 2]},
+    }
+    assert "does not support" in agent.incompatible(info, moe, "helper")
+    assert agent.incompatible(info, QWEN35, "helper") is None
+    both = {
+        "data_protocol": wire.PROTOCOL,
+        "contracts": {"qwen3_5": QWEN35.contract, "qwen3_5_moe": moe.contract},
+        "oqh_versions": {"qwen3_5": [1, 2]},
+    }
+    assert agent.incompatible(both, moe, "helper") is None
+    # The oQh check names the model's family too, not the adapter's others.
+    assert "oQh" in agent.incompatible(both, moe, "helper", oqh=2)
+    with_oqh = {
+        **both,
+        "oqh_versions": {"qwen3_5": [1, 2], "qwen3_5_moe": [1, 2]},
+    }
+    assert agent.incompatible(with_oqh, moe, "helper", oqh=2) is None
 
 
 def test_mask_builder_resolution_dense():
