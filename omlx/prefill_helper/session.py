@@ -250,5 +250,15 @@ class PrefillHelperSession:
     def note_failure(self, reason: str) -> None:
         self.last_error = reason
 
+    def fallbacks(self) -> dict[str, Any]:
+        """The fallback count and last reason, read as one snapshot.
+
+        The status route runs on another thread while the scheduler drops a
+        request; reading the two fields separately can pair a count with the
+        next reason.
+        """
+        with self._lock:
+            return {"count": self.drop_count, "last_reason": self.drop_reason}
+
     def close(self) -> None:
         self.client.close()
