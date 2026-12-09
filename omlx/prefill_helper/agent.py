@@ -376,7 +376,13 @@ def incompatible(
     contracts = info.get("contracts") or {}
     if adapter is None:
         return None if contracts else f"{name} supports no model family."
-    theirs = next((contracts[t] for t in adapter.model_types if t in contracts), None)
+    # One adapter can serve several families (qwen3_5 and qwen3_5_moe), but a
+    # helper's contracts name only the families it was built with. Check the
+    # family this model belongs to: an adapter that speaks the sibling cannot
+    # stand in for it. Adapters built outside `adapter_for` carry no family
+    # and keep the best-effort match.
+    family = (adapter.model_type,) if adapter.model_type else adapter.model_types
+    theirs = next((contracts[t] for t in family if t in contracts), None)
     if theirs is None:
         return f"{name} does not support this model family yet."
     if theirs != adapter.contract:
@@ -384,7 +390,7 @@ def incompatible(
         return f"{name} and this Mac disagree on this model family; update {older}."
     if oqh is not None:
         reads = info.get("oqh_versions") or {}
-        if not any(oqh in reads.get(t, ()) for t in adapter.model_types):
+        if not any(oqh in reads.get(t, ()) for t in family):
             return f"{name} does not read oQh weights of this model family yet."
     return None
 
