@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 import mlx.core as mx
+import numpy as np
 from mlx.utils import tree_flatten
 from mlx_lm.generate import (
     BatchGenerator,
@@ -7251,6 +7252,45 @@ class Scheduler:
         """
         self._prefill_helper = session
 
+    @staticmethod
+    def _helper_takes_vlm_suffix(session: Any) -> bool:
+        """Whether the helper declared it can run text whose positions follow media."""
+        info = getattr(getattr(session, "client", None), "info", None) or {}
+        return info.get("vlm_suffix") is True
+
+    @staticmethod
+    def _vlm_suffix_start(model: Any, tokens: list[int]) -> int:
+        """Index just past the last image token, or 0 when there is none.
+
+        The processor lays the image patches into the prompt as rows the
+        config names with ``image_token_id``, so the end of the media span is
+        the last such row. 0 means "do not split": no media token, or a model
+        whose config does not name one.
+        """
+        config = getattr(model, "config", None)
+        image_token_id = getattr(config, "image_token_id", None)
+        if image_token_id is None and isinstance(config, dict):
+            image_token_id = config.get("image_token_id")
+        if not isinstance(image_token_id, int) or isinstance(image_token_id, bool):
+            return 0
+        cut = 0
+        for index, token in enumerate(tokens):
+            if token == image_token_id:
+                cut = index + 1
+        return cut
+
+    @staticmethod
+    def _vlm_suffix_delta(model: Any) -> int:
+        """The mRoPE delta of text after media, or 0 when the model has none."""
+        language = getattr(model, "_language_model", model)
+        deltas = getattr(language, "_rope_deltas", None)
+        if deltas is None:
+            return 0
+        try:
+            return int(mx.max(deltas).item())
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
     def _start_helper_prefill(
         self,
         request: "Request",
@@ -7258,6 +7298,7 @@ class Scheduler:
         cache: "list[Any] | None",
         sampler: Any,
         logits_processors: Any,
+        extra_feed: Any = None,
     ) -> bool:
         """Queue *request* for the prefill helper; False to prefill it here.
 
@@ -7300,6 +7341,7 @@ class Scheduler:
                 Scheduler._helper_chunk_grid(self, state),
                 state.cache if state.base_size > 0 else None,
                 capture,
+                extra_feed=extra_feed,
             )
         if state.helper is None:
             state.alone = session
@@ -14369,11 +14411,47 @@ class Scheduler:
                         request.cached_tokens,
                     )
 
-                if vlm_embeds is None and Scheduler._start_helper_prefill(
-                    self, request, tokens_to_process, cache_to_use, sampler,
-                    logits_processors,
-                ):
-                    continue
+                if vlm_embeds is None:
+                    if Scheduler._start_helper_prefill(
+                        self, request, tokens_to_process, cache_to_use, sampler,
+                        logits_processors,
+                    ):
+                        continue
+                elif Scheduler._helper_takes_vlm_suffix(self._prefill_helper):
+                    # The helper cannot run the media span, but it can run the
+                    # text after it: prefill the span here and hand over the
+                    # rest with the span's KV as base (#139). The suffix's
+                    # positions carry an mRoPE delta the helper does not know,
+                    # so it travels with every chunk (`extra_feed`).
+                    cut = Scheduler._vlm_suffix_start(self.model, tokens_to_process)
+                    rest = tokens_to_process[cut:]
+                    if (
+                        cut
+                        and len(rest) - 1 >= MIN_TOKENS
+                        and self._prefill_helper.accepts(len(rest) - 1)
+                    ):
+                        prefix_cache, _ = self._do_external_prefill(
+                            request,
+                            tokens_to_process[: cut + 1],
+                            cache_to_use,
+                            vlm_embeds=vlm_embeds,
+                        )
+                        delta = Scheduler._vlm_suffix_delta(self.model)
+                        if Scheduler._start_helper_prefill(
+                            self, request, rest, prefix_cache, sampler,
+                            logits_processors,
+                            extra_feed={"delta": (np.int32(delta), "int32")},
+                        ):
+                            continue
+                        # The helper declined after the span was prefilled;
+                        # finish the suffix here, on top of it.
+                        tokens_to_process = rest
+                        cache_to_use = prefix_cache
+                        vlm_embeds = (
+                            vlm_embeds[0],
+                            vlm_embeds[1],
+                            (request.cached_tokens or 0) + cut,
+                        )
 
                 # Chunked prefill: non-VLM prompts longer than one step are
                 # spread across multiple step() calls. The first chunk is run

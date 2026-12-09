@@ -1277,6 +1277,70 @@ def test_manager_starts_a_new_helper_from_the_saved_speeds(tmp_path):
     a8.close()
 
 
+def test_the_vlm_suffix_start_is_the_end_of_the_media_span():
+    """The split point is the last row the config names as an image token."""
+    model = SimpleNamespace(config=SimpleNamespace(image_token_id=99))
+    assert Scheduler._vlm_suffix_start(model, [1, 2, 99, 99, 3, 4]) == 4
+    assert Scheduler._vlm_suffix_start(model, [99, 5, 6]) == 1
+    # No media token, or a config that names none: never split.
+    assert Scheduler._vlm_suffix_start(model, [1, 2, 3]) == 0
+    assert (
+        Scheduler._vlm_suffix_start(SimpleNamespace(config=SimpleNamespace()), [99])
+        == 0
+    )
+
+
+def test_only_a_helper_that_declares_the_suffix_may_take_it():
+    declared = SimpleNamespace(client=SimpleNamespace(info={"vlm_suffix": True}))
+    silent = SimpleNamespace(client=SimpleNamespace(info={}))
+    assert Scheduler._helper_takes_vlm_suffix(declared)
+    assert not Scheduler._helper_takes_vlm_suffix(silent)
+    assert not Scheduler._helper_takes_vlm_suffix(None)
+
+
+def test_the_suffix_delta_is_the_models_rope_delta():
+    model = SimpleNamespace(
+        _language_model=SimpleNamespace(_rope_deltas=mx.array([[12]]))
+    )
+    assert Scheduler._vlm_suffix_delta(model) == 12
+    assert (
+        Scheduler._vlm_suffix_delta(SimpleNamespace(_language_model=SimpleNamespace()))
+        == 0
+    )
+
+
+def test_extra_feed_rides_with_the_adapter_feed():
+    """The suffix delta travels with every chunk, beside the adapter's arrays."""
+
+    class _Client:
+        info: dict = {}
+
+        def submit(self, tokens, grid, prefix, *, layers=None, feed=None, capture=None):
+            self.captured = feed
+            return SimpleNamespace(chunks=list(grid))
+
+    client = _Client()
+    session = PrefillHelperSession(
+        client, None, None, 1, "helper", [1.0], fixed_layers=1
+    )
+    session.adapter = SimpleNamespace(
+        job_feed=lambda *args: (
+            lambda index: {"rope": (np.zeros(2, np.float32), "float32")}
+        ),
+        prefix_state=lambda *args: None,
+    )
+    session.start(
+        "r",
+        np.arange(8, dtype=np.int32),
+        [8],
+        None,
+        extra_feed={"delta": (np.int32(7), "int32")},
+    )
+    arrays = client.captured(0)
+    assert set(arrays) == {"rope", "delta"}
+    assert int(arrays["delta"][0]) == 7
+
+
 def test_a_guard_fallback_is_visible_in_the_status(tmp_path, monkeypatch):
     """The status wiring: what the session counts, the manager reports."""
     monkeypatch.setattr(manager_module, "_RETRY_DELAYS_S", (0.05,))
