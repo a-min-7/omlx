@@ -1277,6 +1277,23 @@ def test_manager_starts_a_new_helper_from_the_saved_speeds(tmp_path):
     a8.close()
 
 
+def test_a_guard_fallback_is_visible_in_the_status(tmp_path, monkeypatch):
+    """Armed and ready is not the same as being used: a fallback is counted
+    and its reason kept, so an operator does not have to find the log line."""
+    monkeypatch.setattr(manager_module, "_RETRY_DELAYS_S", (0.05,))
+    attached = []
+    fake = _FakeLauncher(None, fits=1)
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None)
+    assert _wait_state(manager, "ready")["held"] == 1
+    assert manager.status()["fallbacks"] == {"count": 0, "last_reason": None}
+    manager._session.drop("req-1", "memory guard allows 672 of 4043 tokens")
+    status = manager.status()
+    assert status["fallbacks"]["count"] == 1
+    assert "672 of 4043" in status["fallbacks"]["last_reason"]
+    manager.close()
+
+
 # ---------------------------------------------------------------------------
 # Admin routes.
 # ---------------------------------------------------------------------------

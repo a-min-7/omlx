@@ -69,6 +69,12 @@ class PrefillHelperSession:
     min_tokens: int = MIN_TOKENS
     last_error: str | None = None
     last_prompt: dict[str, Any] | None = None
+    # Why the most recent request fell back to this Mac, and how many have
+    # since the session started. The log line is easy to miss; the status
+    # surface carries the same fact so an operator can see that the
+    # accelerator is not being used, not only that it is armed.
+    drop_reason: str | None = None
+    drop_count: int = 0
     unit_helper: float | None = None
     unit_host: float | None = None
     # Seconds per token a split adds on this Mac besides its layers: taking
@@ -220,6 +226,8 @@ class PrefillHelperSession:
     def drop(self, request_id: str, reason: str) -> None:
         with self._lock:
             job = self._jobs.pop(request_id, None)
+            self.drop_reason = reason
+            self.drop_count += 1
         if job is not None:
             job.cancel()
         logger.warning(
