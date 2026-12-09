@@ -424,10 +424,15 @@ class Attention:
             index_queries[0].swapaxes(0, 1),
         )
 
-    def __call__(self, x: mx.array, cache: QSACache) -> mx.array:
+    def __call__(
+        self, x: mx.array, cache: QSACache, position_delta: int = 0
+    ) -> mx.array:
         _, rows, _ = x.shape
         past = cache.offset
         positions = mx.arange(past, past + rows, dtype=mx.int32)
+        if position_delta:
+            # Media before this chunk moves every text position (#139).
+            positions = positions + position_delta
         outs = (self.q_proj(x), self.k_proj(x), self.v_proj(x), self.index_proj(x))
         if self.fused_prep:
             prepared = self._prepare_fused(*outs, past)

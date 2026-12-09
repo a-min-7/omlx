@@ -272,7 +272,7 @@ class GatedDeltaNet:
         gated = gate(y, inverse, self.norm_weight, z.reshape(y.shape))
         return gated.reshape(1, y.shape[1], -1)
 
-    def __call__(self, x: mx.array, cache: list) -> mx.array:
+    def __call__(self, x: mx.array, cache: list, position_delta: int = 0) -> mx.array:
         q, k, v, cache[0] = self.prework(self.qkv(x), cache[0])
         gamma, beta = self.gates(self.a(x), self.b(x))
         y, cache[1] = self.recurrence(q, k, v, gamma, beta, cache[1])
@@ -693,11 +693,16 @@ class Layer:
         return [None] * (4 if self.ple is not None else 2)
 
     def __call__(
-        self, h: mx.array, tokens: mx.array, rows: mx.array | None, cache: Any
+        self,
+        h: mx.array,
+        tokens: mx.array,
+        rows: mx.array | None,
+        cache: Any,
+        position_delta: int = 0,
     ) -> mx.array:
         if self.ple is not None:
             h = h + self.ple(h, tokens, rows, cache)
         mixed, inject = self.attn_hc(h)
-        h = self.attn_hc.write(h, self.mixer(mixed, cache), inject)
+        h = self.attn_hc.write(h, self.mixer(mixed, cache, position_delta), inject)
         mixed, inject = self.mlp_hc(h)
         return self.mlp_hc.write(h, self.mlp(mixed), inject)

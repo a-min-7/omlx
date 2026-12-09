@@ -148,6 +148,7 @@ class Stage:
         tokens: mx.array,
         h: mx.array | None,
         inputs: Arrays | None,
+        position_delta: int = 0,
     ) -> tuple[mx.array, dict[str, mx.array]]:
         """Run the job's layers; ``inputs`` is None only for a warm-up chunk."""
         if h is None:
@@ -158,7 +159,7 @@ class Stage:
             rows = None
             if layer.ple is not None and inputs is not None:
                 rows = ple_rows(inputs, f"p{index}.", tokens.shape[0])
-            h = layer(h, tokens, rows, cache)
+            h = layer(h, tokens, rows, cache, position_delta)
             if isinstance(cache, QSACache):
                 state.update(
                     {f"{index}.{s}": a for s, a in zip(_QSA_SLOTS, cache.appended)}
@@ -208,9 +209,16 @@ class Stage:
     ) -> tuple[Arrays, Arrays]:
         # The host adapter of this family captures no layer outputs.
         h = None if boundary is None else from_host(boundary["h"])
+        delta_arr = (inputs or {}).get("delta")
+        if delta_arr is None and boundary is not None:
+            delta_arr = boundary.get("delta")
+        position_delta = 0 if delta_arr is None else int(from_host(delta_arr).item())
         ids = mx.array(np.asarray(tokens, dtype=np.int32))
-        h, state = self._forward(job, ids, h, inputs)
-        return {"h": to_host(h)}, {name: to_host(a) for name, a in state.items()}
+        h, state = self._forward(job, ids, h, inputs, position_delta)
+        out = {"h": to_host(h)}
+        if delta_arr is not None:
+            out["delta"] = delta_arr
+        return out, {name: to_host(a) for name, a in state.items()}
 
 
 def load_stage(model_dir: str | Path, first: int, last: int) -> Stage:

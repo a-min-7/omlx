@@ -1339,6 +1339,15 @@ def test_helper_follows_the_hosts_recast_not_its_setting():
     assert [call[3] for call in configured] == [False, True]
 
 
+def test_qwen4_suffix_positions_carry_the_delta():
+    """The host's later layers see the same mRoPE delta as the helper's."""
+    from omlx.prefill_helper.adapters.qwen4_exp import _positions as qwen4_positions
+
+    item = SimpleNamespace(offset=100)
+    assert qwen4_positions(item, 3)[0].tolist() == [100, 101, 102]
+    assert qwen4_positions(item, 3, 7)[0].tolist() == [107, 108, 109]
+
+
 def test_the_vlm_suffix_start_is_the_end_of_the_media_span():
     """The split point is the last row the config names as an image token."""
     model = SimpleNamespace(config=SimpleNamespace(image_token_id=99))
