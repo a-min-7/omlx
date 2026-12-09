@@ -4,14 +4,19 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import time
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 _DNS_SD = "/usr/bin/dns-sd"
 
@@ -40,8 +45,56 @@ def _spawn_bonjour(args: Sequence[str]) -> _BonjourProcess:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        start_new_session=True,
     )
+
+
+def _instance_name(hostname: str | None = None) -> str:
+    resolved = (hostname or socket.gethostname()).removesuffix(".local")
+    return f"oMLX on {resolved}"[:63]
+
+
+def _ps_arguments() -> str:
+    return subprocess.run(
+        ("/bin/ps", "-ww", "-axo", "pid=,args="),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def reap_stale_advertisers(
+    *,
+    version: str,
+    hostname: str | None = None,
+    list_processes: Callable[[], str] = _ps_arguments,
+    kill: Callable[[int, int], None] = os.kill,
+) -> list[int]:
+    """Stop this host's Bonjour advertisers that carry another version."""
+
+    marker = f"-R {_instance_name(hostname)} {_OMLX_SERVICE}"
+    stopped: list[int] = []
+    for line in list_processes().splitlines():
+        fields = line.split(None, 1)
+        if len(fields) != 2 or marker not in fields[1]:
+            continue
+        match = re.search(r"\bversion=(\S+)", fields[1])
+        if match is None or match.group(1) == version:
+            continue
+        pid = int(fields[0])
+        try:
+            kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            logger.warning(
+                "Cannot stop a stale Bonjour advertiser (pid %d, version %s): "
+                "permission denied",
+                pid,
+                match.group(1),
+            )
+            continue
+        stopped.append(pid)
+    return stopped
 
 
 class BonjourPublisher:
@@ -74,7 +127,7 @@ class BonjourPublisher:
 
     @property
     def command(self) -> tuple[str, ...]:
-        instance = f"oMLX on {self._hostname}"[:63]
+        instance = _instance_name(self._hostname)
         return (
             self._executable,
             "-R",
