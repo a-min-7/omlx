@@ -73,3 +73,6 @@ class Layer(_Layer):
 
     def __init__(self, w: Weights, text: dict[str, Any], linear: bool):
         super().__init__(w, text, linear, mlp_block=MLP)
+        # The dense layer's projections stay addressable by their own names:
+        # the upstream tests and the stage code read ``layer.down`` directly.
+        self.gate, self.up, self.down = self.mlp.gate, self.mlp.up, self.mlp.down
