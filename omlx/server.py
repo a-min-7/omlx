@@ -48,6 +48,7 @@ import logging
 import math
 import os
 import shutil
+import subprocess
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -522,7 +523,7 @@ def _remove_legacy_ced_ssd_cache_for_server() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """FastAPI lifespan for startup/shutdown events."""
-    from .cluster.discovery import BonjourPublisher
+    from .cluster.discovery import BonjourPublisher, reap_stale_advertisers
 
     bonjour_publisher = None
     bonjour_task = None
@@ -596,6 +597,10 @@ async def lifespan(app: FastAPI):
     # and API port without asking the user to type an SSH target. Publication
     # is best-effort: inference remains available if Bonjour is disabled.
     if _server_state.global_settings is not None and distributed_inference_enabled():
+        try:
+            reap_stale_advertisers(version=__version__)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("Could not reap a stale Bonjour advertiser: %s", exc)
         bonjour_publisher = BonjourPublisher(
             port=_server_state.global_settings.server.port,
             version=__version__,

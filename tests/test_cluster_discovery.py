@@ -9,6 +9,8 @@ import errno
 import io
 import json
 import logging
+import os
+import signal
 import socket
 import struct
 import time
@@ -26,6 +28,7 @@ from omlx.cluster.discovery import (
     _classify_link,
     _default_interface_lister,
     _http_probe_node_id,
+    _spawn_bonjour,
     _system_proxy_probe_node_id,
     _tailscale_executable,
     cluster_hash_u64,
@@ -34,6 +37,7 @@ from omlx.cluster.discovery import (
     encode_hello,
     encode_wassup,
     interface_link,
+    reap_stale_advertisers,
 )
 from omlx.cluster.identity import NodeIdentity
 from omlx.cluster.registry import DeviceRegistry
@@ -1511,3 +1515,41 @@ def test_bonjour_publisher_rate_limits_restart_after_exit():
     now[0] += 30
     assert publisher.ensure_running() is True
     assert len(calls) == 2
+
+
+def test_bonjour_child_stays_in_the_callers_process_group():
+    child = _spawn_bonjour(("/bin/sleep", "5"))
+    try:
+        assert os.getpgid(child.pid) == os.getpgid(0)
+    finally:
+        child.terminate()
+        child.wait(timeout=2)
+
+
+def test_reap_stale_advertisers_stops_only_another_versions_advertiser():
+    ps_output = "\n".join(
+        (
+            "  99001 /usr/bin/dns-sd -R oMLX on studio _omlx._tcp. local. 8000 "
+            "hostname=studio version=0.8.6+fork.aaaa ssh_port=22",
+            "  99002 /usr/bin/dns-sd -R oMLX on studio _omlx._tcp. local. 8000 "
+            "hostname=studio version=1.2.3 ssh_port=22",
+            "  99003 /usr/bin/dns-sd -R oMLX on other _omlx._tcp. local. 8000 "
+            "hostname=other version=0.8.6+fork.aaaa ssh_port=22",
+            "  99004 /usr/bin/dns-sd -R oMLX on studio _other._tcp. local. 8000 "
+            "hostname=studio version=0.8.6+fork.aaaa ssh_port=22",
+            "  99005 /usr/bin/dns-sd -R oMLX on studio _omlx._tcp. local. 8000 "
+            "hostname=studio",
+            "  99006 /usr/bin/python3 -m pytest",
+        )
+    )
+    killed = []
+
+    stopped = reap_stale_advertisers(
+        version="1.2.3",
+        hostname="studio",
+        list_processes=lambda: ps_output,
+        kill=lambda pid, signum: killed.append((pid, signum)),
+    )
+
+    assert stopped == [99001]
+    assert killed == [(99001, signal.SIGTERM)]
