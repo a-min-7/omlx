@@ -35,14 +35,32 @@ FIRST_STAGE_MIN = 1
 PACKS_WEIGHTS = True
 
 # The expert projections a MoE layer banks. The loader joins the first two into
-# one gathered bank and takes the third on its own; the plan refuses oQh signs
-# on either, so both read this one list.
+# one gathered bank and takes the third on its own; the slicing below is the
+# loader's, so keep this list in that order.
 BANK_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+# A coded bank may also be written fused (oQh v2), so the refusal looks wider
+# than the loader's own names.
+_CODED_PROJECTIONS = (*BANK_PROJECTIONS, "gate_up_proj")
+_CODED_PARTS = (checkpoint.OQH_SIGNS, *checkpoint.TRELLIS_PARTS)
 
 
 def is_banked(name: str) -> bool:
     """Whether the loader banks this tensor: a MoE layer's expert projections."""
     return ".switch_mlp." in name and name.rpartition(".")[2] in BANK_PROJECTIONS
+
+
+def is_coded_bank(name: str) -> bool:
+    """Whether this tensor is a coded (oQh v1 signs or oQh v2 trellis) part of
+    a MoE expert bank.
+
+    A v2 bank has no ``.weight`` tensor, so the guard cannot key on one: it
+    scans the named part instead.
+    """
+    return ".switch_mlp." in name and any(
+        f".{projection}.{part}" in name
+        for projection in _CODED_PROJECTIONS
+        for part in _CODED_PARTS
+    )
 
 
 def resident(tensor: str) -> bool:
@@ -89,6 +107,10 @@ def plan(model_dir: str | Path, packed_weights: bool = False) -> tuple[int, list
     for name, weight in index.items():
         base = name.removesuffix(".weight")
         layer = checkpoint.layer_of(name)
+        # Refuse a coded bank before any shape or residency skip: a v2 bank
+        # carries no ``.weight`` tensor at all, so it is only visible here.
+        if is_coded_bank(name):
+            raise ValueError(f"oQh expert banks are not supported: {name}")
         growth = checkpoint.trellis_growth(index, name)
         if growth is not None:
             if layer is not None and resident(name) and not packed_weights:
@@ -99,11 +121,6 @@ def plan(model_dir: str | Path, packed_weights: bool = False) -> tuple[int, list
         # An expert bank is 3-D [experts, out, in]; unpacking one to dense
         # 16-bit would multiply the memory estimate by the expert count.
         if len(weight.shape) != 2:
-            # The loader refuses an oQh bank and only ever banks the expert
-            # projections, so the estimate asks its question the same way: a
-            # signed tensor the loader never banks is skipped like any other.
-            if is_banked(base) and checkpoint.is_oqh(index, base):
-                raise ValueError(f"oQh expert banks are not supported: {name}")
             continue
         signs = index.get(f"{base}.{checkpoint.OQH_SIGNS}")
         if signs is not None:

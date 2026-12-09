@@ -14,7 +14,11 @@ mx = pytest.importorskip("mlx.core")
 
 from omlx_cuda_helper import checkpoint, families, oqh, tensors  # noqa: E402
 from omlx_cuda_helper.families import qwen3_5_moe  # noqa: E402
-from omlx_cuda_helper.families.qwen3_5_moe.layers import MoE, Weights  # noqa: E402
+from omlx_cuda_helper.families.qwen3_5_moe.layers import (  # noqa: E402
+    MoE,
+    Weights,
+    _refuse_coded_banks,
+)
 from omlx_cuda_helper.families.qwen3_5_moe.stage import load_stage  # noqa: E402
 
 # Recorded by tests/fixtures/record_prefill_contract.py in the oMLX tree.
@@ -273,5 +277,46 @@ def test_plan_refuses_only_a_signed_expert_bank(monkeypatch):
     base = banks[0].removesuffix(".weight")
     signed[f"{base}.{oqh.SIGNS}"] = index[banks[0]]
     monkeypatch.setattr(checkpoint, "tensors", lambda _: signed)
+    with pytest.raises(ValueError, match="oQh expert banks"):
+        qwen3_5_moe.plan(model)
+
+
+def test_the_family_advertises_the_oqh_formats_its_stage_reads():
+    """The adapter serves qwen3_5 and qwen3_5_moe from one instance; the host
+    checks oQh support across every model type it serves. Advertising no oQh
+    here makes the host accept an oQh MoE checkpoint that the helper's control
+    channel then refuses, so the family must name the formats it reads."""
+    assert families.FAMILIES["qwen3_5_moe"].oqh == (1, 2)
+    assert families.oqh_formats()["qwen3_5_moe"] == (1, 2)
+
+
+def test_a_trellis_coded_expert_bank_is_refused():
+    """A v2 bank has no ``.weight`` tensor, so ``_bank`` cannot see it."""
+    root = "language_model.model.layers.0.mlp.switch_mlp."
+    weights = {
+        f"{root}gate_up_proj.tq_words": np.zeros((4, 8), np.float32),
+        f"{root}gate_up_proj.tq_rscale": np.zeros((4, 8), np.float32),
+    }
+    with pytest.raises(ValueError, match="oQh expert banks"):
+        _refuse_coded_banks(Weights(weights, {}, root))
+
+
+def test_plan_refuses_a_trellis_coded_expert_bank(monkeypatch):
+    """The plan asks the loader's question for v2 as well as v1: a coded bank
+    is refused before the shape skip, because the v2 bank has no 3-D weight."""
+    model = FIXTURE / "model"
+    index = checkpoint.tensors(model)
+    banks = [
+        name
+        for name, tensor in index.items()
+        if name.endswith(".weight")
+        and ".switch_mlp." in name
+        and len(tensor.shape) == 3
+    ]
+    assert banks, "the fixture records the expert banks"
+    coded = dict(index)
+    base = banks[0].removesuffix(".weight")
+    coded[f"{base}.tq_words"] = index[banks[0]]
+    monkeypatch.setattr(checkpoint, "tensors", lambda _: coded)
     with pytest.raises(ValueError, match="oQh expert banks"):
         qwen3_5_moe.plan(model)
