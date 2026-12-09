@@ -14,7 +14,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from ... import oqh
+from ... import checkpoint, oqh
 from .. import _qwen35_kernels as kernels
 from .._qwen35_layers import (
     Attention,
@@ -68,6 +68,22 @@ def stacked_sum(x: mx.array) -> mx.array:
     return total
 
 
+def _refuse_coded_banks(banks: Weights) -> None:
+    """Refuse an oQh or trellis (v2) coded expert bank.
+
+    A v2 bank has no ``.weight`` tensor, so ``_bank``'s per-projection check
+    cannot see it; every coded part of the bank is refused here instead.
+    """
+    for name in banks.arrays:
+        if not name.startswith(banks.root):
+            continue
+        rest = name[len(banks.root) :]
+        if rest.endswith(f".{oqh.SIGNS}") or any(
+            rest.endswith(f".{part}") for part in checkpoint.TRELLIS_PARTS
+        ):
+            raise ValueError("oQh expert banks are not supported by this family")
+
+
 class MoE:
     """Routed expert MLPs plus a gated shared expert."""
 
@@ -92,6 +108,7 @@ class MoE:
         # mlp.switch_mlp.*, the routers as mlp.gate and the shared expert as
         # mlp.shared_expert.*.
         banks = w.at("switch_mlp")
+        _refuse_coded_banks(banks)
         # Gate and up share their input rows: one gather computes both.
         self.gate_up = self._bank(banks, BANK_PROJECTIONS[:2])
         self.down = self._bank(banks, BANK_PROJECTIONS[2:])
