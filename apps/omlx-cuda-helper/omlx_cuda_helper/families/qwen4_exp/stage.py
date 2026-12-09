@@ -36,6 +36,9 @@ _QSA_SLOTS = ("k", "v", "ik", "ip")
 
 
 class Stage:
+    # Runs a text suffix after a media span; its positions come with a delta.
+    supports_vlm_suffix = True
+
     def __init__(self, model_dir: str | Path, first: int, last: int):
         config = checkpoint.load_config(model_dir)
         text = read_text_config(config)

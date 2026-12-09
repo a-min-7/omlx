@@ -32,6 +32,9 @@ Arrays = dict[str, HostArray]
 
 
 class Stage:
+    # Runs a text suffix after a media span; its positions come with a delta.
+    supports_vlm_suffix = True
+
     def __init__(
         self,
         model_dir: str | Path,

@@ -598,6 +598,9 @@ def main(argv: list[str] | None = None) -> int:
         "version": __version__,
         "contract": families.FAMILIES[args.model_type].contract,
         "model_type": args.model_type,
+        # The host may hand over a text suffix after media (#139); keyed to
+        # the stage, because only the families below apply the position delta.
+        "vlm_suffix": bool(getattr(stage, "supports_vlm_suffix", False)),
         "layers": args.last,
         "warm_tokens": args.warm_tokens,
         "warm_seconds": max(warm_seconds, warm_before),
