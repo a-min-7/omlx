@@ -14454,10 +14454,49 @@ class Scheduler:
                             )
                             continue
                         except _PrefillEvictionNeeded as e:
-                            self.uid_to_request_id.pop(temp_uid, None)
-                            self.request_id_to_uid.pop(request.request_id, None)
+                            get_prefill_tracker().remove(request.request_id)
                             self._pause_for_prefill_eviction(request, e.request)
                             break
+                        except PrefillMemoryExceededError as e:
+                            # Mirror the normal path's per-request teardown.
+                            logger.error(
+                                "Prefill capacity rejected for %s: %s",
+                                request.request_id,
+                                e,
+                            )
+                            self._release_paged_cache_for_request(request.request_id)
+                            self.requests.pop(request.request_id, None)
+                            self._clear_request_admission_bookkeeping(
+                                request.request_id
+                            )
+                            get_prefill_tracker().remove(request.request_id)
+                            Scheduler._clear_cache(self)
+                            rejected_outputs.append(
+                                _prefill_memory_exception_output(request.request_id, e)
+                            )
+                            continue
+                        except RuntimeError as e:
+                            logger.error(
+                                "Prefill failed for %s: %s", request.request_id, e
+                            )
+                            self._release_paged_cache_for_request(request.request_id)
+                            self.requests.pop(request.request_id, None)
+                            self._clear_request_admission_bookkeeping(
+                                request.request_id
+                            )
+                            get_prefill_tracker().remove(request.request_id)
+                            Scheduler._clear_cache(self)
+                            if self._requeue_or_fail_prefill(request, e):
+                                continue
+                            rejected_outputs.append(
+                                RequestOutput(
+                                    request_id=request.request_id,
+                                    finished=True,
+                                    finish_reason="error",
+                                    error=str(e),
+                                )
+                            )
+                            continue
                         finally:
                             self.uid_to_request_id.pop(temp_uid, None)
                             self.request_id_to_uid.pop(request.request_id, None)
