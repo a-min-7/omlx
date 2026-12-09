@@ -1278,8 +1278,7 @@ def test_manager_starts_a_new_helper_from_the_saved_speeds(tmp_path):
 
 
 def test_a_guard_fallback_is_visible_in_the_status(tmp_path, monkeypatch):
-    """Armed and ready is not the same as being used: a fallback is counted
-    and its reason kept, so an operator does not have to find the log line."""
+    """The status wiring: what the session counts, the manager reports."""
     monkeypatch.setattr(manager_module, "_RETRY_DELAYS_S", (0.05,))
     attached = []
     fake = _FakeLauncher(None, fits=1)
@@ -1292,6 +1291,36 @@ def test_a_guard_fallback_is_visible_in_the_status(tmp_path, monkeypatch):
     assert status["fallbacks"]["count"] == 1
     assert "672 of 4043" in status["fallbacks"]["last_reason"]
     manager.close()
+
+
+def test_the_memory_guard_drop_is_counted_at_the_real_drop_site():
+    """`_plan_helper_chunk` is where a shrunk chunk becomes a fallback; the
+    count must be on the session the status reads, not in the log only."""
+    session = PrefillHelperSession(
+        SimpleNamespace(info={}), None, None, 1, "helper-mac", [1.0]
+    )
+    helper = SimpleNamespace(session=session, next_size=lambda: 16)
+    state = SimpleNamespace(
+        helper=helper,
+        base_size=0,
+        tokens_processed=0,
+        cache=None,
+        request=SimpleNamespace(request_id="req-1"),
+    )
+    scheduler = SimpleNamespace(
+        memory_monitor=None,
+        _prefill_helper=session,
+        _guard_prefill_chunk=lambda n, **_: n,
+        # The guard admits 4 of the 16-token chunk, as the host did at 672
+        # of 4,043 in the 2026-12-09 joint run.
+        _adaptive_chunk_size=lambda n, **_: 4,
+    )
+    assert Scheduler._plan_helper_chunk(scheduler, state, 0.0, True) is None
+    assert state.helper is None
+    assert session.fallbacks() == {
+        "count": 1,
+        "last_reason": "memory guard allows 4 of 16 tokens",
+    }
 
 
 # ---------------------------------------------------------------------------

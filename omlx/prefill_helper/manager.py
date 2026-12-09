@@ -670,10 +670,7 @@ class PrefillHelperManager:
             status["out_of_memory"] = session.client.out_of_memory
             # Every reason a request fell back (memory guard, contention, a
             # protocol slip), not only the helper's own OOM.
-            status["fallbacks"] = {
-                "count": session.drop_count,
-                "last_reason": session.drop_reason,
-            }
+            status["fallbacks"] = session.fallbacks()
             if session.client.job_count():
                 status["state"] = "working"
         return status
