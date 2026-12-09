@@ -59,13 +59,22 @@ def _is_qsa(item: Any) -> bool:
     return hasattr(item, "update_indexer")
 
 
-def _positions(item: Any, length: int) -> mx.array:
-    # Text-only prefill: positions continue from the cache offset.
-    return mx.arange(item.offset, item.offset + length, dtype=mx.int32)[None]
+def _positions(item: Any, length: int, position_delta: int = 0) -> mx.array:
+    # Text-only prefill: positions continue from the cache offset. A text
+    # suffix after media is moved by the mRoPE delta (#139).
+    positions = mx.arange(item.offset, item.offset + length, dtype=mx.int32)
+    if position_delta:
+        positions = positions + position_delta
+    return positions[None]
 
 
 def _run_layers(
-    lm: Any, h: mx.array, tokens: mx.array, layers: list, cache: list
+    lm: Any,
+    h: mx.array,
+    tokens: mx.array,
+    layers: list,
+    cache: list,
+    position_delta: int = 0,
 ) -> mx.array:
     """``layers`` on the residual streams; returns them with every write applied."""
     language = _language(lm)
@@ -83,7 +92,11 @@ def _run_layers(
         if linear is not None
         else None
     )
-    positions = _positions(attention, h.shape[1]) if attention is not None else None
+    positions = (
+        _positions(attention, h.shape[1], position_delta)
+        if attention is not None
+        else None
+    )
     defer = language.hc_fused.write_enabled()
     write = None
     for layer, c in zip(layers, cache):
@@ -363,14 +376,21 @@ class Qwen4ExpAdapter(StageAdapter):
             if "ple" in layer:
                 layer.ple.ple_embedding.ngram_embedding.put(inputs, i)
         before = {i: c.offset for i, c in enumerate(cache) if _is_qsa(c)}
+        delta_arr = inputs.get("delta") if inputs else None
+        position_delta = (
+            0 if delta_arr is None else int(np.asarray(delta_arr[0]).reshape(-1)[0])
+        )
         h = lm.model.embed_tokens(tokens)
         h = mx.tile(h, (1, 1, lm.model.args.hc_count))
-        h = _run_layers(lm, h, tokens, layers, cache)
+        h = _run_layers(lm, h, tokens, layers, cache, position_delta)
         state: Arrays = {}
         for i, c in enumerate(cache):
             state.update(_cache_state(i, c, before.get(i)))
         mx.eval(h, list(state.values()))
-        return {"h": h}, state
+        boundary: Arrays = {"h": h}
+        if delta_arr is not None:
+            boundary["delta"] = delta_arr
+        return boundary, state
 
     def run_rest(
         self,
@@ -384,7 +404,13 @@ class Qwen4ExpAdapter(StageAdapter):
         capture: Capture | None = None,
         **kwargs: Any,
     ) -> Any:
-        h = _run_layers(lm, boundary["h"], tokens, _layers(lm)[k:], cache[k:])
+        delta_arr = boundary.get("delta")
+        position_delta = (
+            0 if delta_arr is None else int(np.asarray(delta_arr[0]).reshape(-1)[0])
+        )
+        h = _run_layers(
+            lm, boundary["h"], tokens, _layers(lm)[k:], cache[k:], position_delta
+        )
         host_ref = getattr(lm.model, "_omlx_mtp_prime_host", None)
         host = host_ref() if host_ref is not None else None
         if host is None or not prompt_priming.capture_eligible(host, cache):

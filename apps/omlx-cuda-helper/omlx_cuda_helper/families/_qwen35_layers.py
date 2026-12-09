@@ -298,6 +298,7 @@ class Attention:
         cache: KVCache,
         frequencies: mx.array,
         rot: mx.array | None = None,
+        position_delta: int = 0,
     ) -> mx.array:
         rows = x.shape[1]
         rot = self.q_proj.rotated(x) if rot is None else rot
@@ -307,7 +308,11 @@ class Attention:
         values = self.v_proj(x, rot).reshape(1, rows, self.kv_heads, self.head_dim)
         queries = mx.fast.rms_norm(queries, self.q_norm, self.eps).transpose(0, 2, 1, 3)
         keys = mx.fast.rms_norm(keys, self.k_norm, self.eps).transpose(0, 2, 1, 3)
+        # Media before this chunk moves every text position by the mRoPE delta
+        # the host computed; the cache offset alone does not carry it (#139).
         positions = mx.arange(cache.offset, cache.offset + rows, dtype=mx.int32)
+        if position_delta:
+            positions = positions + position_delta
         queries = rotate(queries, positions, frequencies)
         cache.append(rotate(keys, positions, frequencies), values.transpose(0, 2, 1, 3))
         output = self.attend(queries, cache.keys, cache.values)
@@ -369,12 +374,16 @@ class Layer:
         return normed, oqh.norm_rotate(x, weight, *rotation, self.eps)
 
     def __call__(
-        self, x: mx.array, cache: Any, frequencies: mx.array | None
+        self,
+        x: mx.array,
+        cache: Any,
+        frequencies: mx.array | None,
+        position_delta: int = 0,
     ) -> mx.array:
         reader = self.mixer.qkv if self.linear else self.mixer.q_proj
         normed, rot = self._norm(x, self.input_norm, reader)
         if self.linear:
             h = x + self.mixer(normed, cache, rot)
         else:
-            h = x + self.mixer(normed, cache, frequencies, rot)
+            h = x + self.mixer(normed, cache, frequencies, rot, position_delta)
         return h + self.mlp(*self._norm(h, self.post_norm, self.mlp.reader))

@@ -123,10 +123,12 @@ def _run_layers(
     first: int = 0,
     capture: Capture | None = None,
     frequencies: mx.array | None = None,
+    position_delta: int = 0,
 ) -> mx.array:
     """``layers`` (global ids from ``first``) on the hidden state, with the
     masks and positions of the model-level forward. ``frequencies`` replace
-    the rotary frequencies of the attention layers."""
+    the rotary frequencies of the attention layers. ``position_delta`` moves
+    every position past media, which the cache offset does not carry (#139)."""
     pairs = list(zip(layers, cache))
     if frequencies is not None:
         for layer in layers:
@@ -140,8 +142,11 @@ def _run_layers(
     if attention is not None:
         layer, item = attention
         fa_mask = _language_symbol(lm, "_create_qwen3_5_attention_mask")(h, item)
-        # Text-only prefill: positions continue from the cache offset.
+        # Text-only prefill: positions continue from the cache offset. A text
+        # suffix after media is moved by the mRoPE delta the host computed.
         positions = mx.arange(item.offset, item.offset + h.shape[1], dtype=mx.int32)
+        if position_delta:
+            positions = positions + position_delta
         positions = mx.broadcast_to(positions[None, None], (3, *h.shape[:2]))
         rotary = layer.self_attn.rotary_emb
         if not rotary.fused_apply:
@@ -277,6 +282,10 @@ class Qwen35Adapter(StageAdapter):
         # GPU may round its own another way.
         rope = inputs.get("rope") if inputs else None
         frequencies = None if rope is None else wire.from_host(*rope)
+        delta_arr = inputs.get("delta") if inputs else None
+        position_delta = (
+            0 if delta_arr is None else int(np.asarray(delta_arr[0]).reshape(-1)[0])
+        )
         h = _run_layers(
             lm,
             lm.model.embed_tokens(tokens),
@@ -284,6 +293,7 @@ class Qwen35Adapter(StageAdapter):
             cache,
             capture=capture,
             frequencies=frequencies,
+            position_delta=position_delta,
         )
         state: Arrays = {}
         for i, c in enumerate(cache):
@@ -292,6 +302,9 @@ class Qwen35Adapter(StageAdapter):
         if frequencies is not None:
             # They travel on with the hidden state for a helper's next stage.
             boundary["rope"] = frequencies
+        if delta_arr is not None:
+            # The later layers run on this Mac with the same delta.
+            boundary["delta"] = delta_arr
         mx.eval(h, list(state.values()), list(capture.out.values()) if capture else [])
         return boundary, state
 
@@ -307,7 +320,19 @@ class Qwen35Adapter(StageAdapter):
         capture: Capture | None = None,
         **kwargs: Any,
     ) -> Any:
-        h = _run_layers(lm, boundary["h"], _layers(lm)[k:], cache[k:], k, capture)
+        delta_arr = boundary.get("delta")
+        position_delta = (
+            0 if delta_arr is None else int(np.asarray(delta_arr[0]).reshape(-1)[0])
+        )
+        h = _run_layers(
+            lm,
+            boundary["h"],
+            _layers(lm)[k:],
+            cache[k:],
+            k,
+            capture,
+            position_delta=position_delta,
+        )
         if not prompt_priming.capture_eligible(lm, cache):
             return None
         # Lightning MTP primes its head from the normed hidden of every chunk.

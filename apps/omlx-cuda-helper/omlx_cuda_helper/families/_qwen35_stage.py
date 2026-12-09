@@ -144,6 +144,7 @@ class Stage:
         h: mx.array,
         frequencies: mx.array | None,
         keep: dict[int, int] | None = None,
+        position_delta: int = 0,
     ) -> tuple[mx.array, dict[str, mx.array], dict[int, mx.array]]:
         """Run the job's layers on ``h``.
 
@@ -156,7 +157,7 @@ class Stage:
             layer, index = self.layers[j], self.first + j
             if not layer.linear and frequencies is None:
                 raise RuntimeError("No rotary frequencies for this chunk (rope)")
-            h = layer(h, cache, frequencies)
+            h = layer(h, cache, frequencies, position_delta)
             if layer.linear:
                 state[f"{index}.0"], state[f"{index}.1"] = cache
             else:
@@ -207,19 +208,24 @@ class Stage:
         if boundary is None:
             h = self._embed(mx.array(np.asarray(tokens, dtype=np.int32)))[None]
             rope = inputs.get("rope")
+            delta_arr = inputs.get("delta")
         else:
             h = from_host(boundary["h"])
             rope = boundary.get("rope")
+            delta_arr = boundary.get("delta")
         frequencies = None if rope is None else from_host(rope)
         if rope is not None and frequencies.shape != self.frequencies.shape:
             raise ValueError("The rotary frequencies do not fit this model (rope)")
+        position_delta = 0 if delta_arr is None else int(from_host(delta_arr).item())
         keep = None
         if capture and start + h.shape[1] > capture["from"]:
             row = max(0, capture["from"] - start)
             keep = {i: row for i in capture["layers"]}
-        h, state, kept = self._forward(job, h, frequencies, keep)
+        h, state, kept = self._forward(job, h, frequencies, keep, position_delta)
         out = {f"cap.{i}": to_host(rows) for i, rows in kept.items()}
         out["h"] = to_host(h)
         if rope is not None:
             out["rope"] = rope
+        if delta_arr is not None:
+            out["delta"] = delta_arr
         return out, {name: to_host(a) for name, a in state.items()}
