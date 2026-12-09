@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from .adapter import StageAdapter
+from .adapter import HostArrays, StageAdapter
 from .client import Chunk, HelperClient, HelperJob
 
 logger = logging.getLogger(__name__)
@@ -181,11 +181,14 @@ class PrefillHelperSession:
         grid: list[int],
         cache: list | None,
         capture: tuple[list[int], int] | None = None,
+        extra_feed: HostArrays | None = None,
     ) -> HelperPrefill | None:
         """Queue a job; ``cache`` holds a restored prefix (None without one).
 
         ``capture`` names a block drafter's layers and the first job row of
-        its window; the helper returns the ones it runs.
+        its window; the helper returns the ones it runs. ``extra_feed`` adds
+        per-chunk host arrays the adapter's feed does not know about — the
+        position delta of a text suffix that follows an image (#139).
         """
         with self._lock:
             stale = self._jobs.pop(request_id, None)
@@ -202,7 +205,16 @@ class PrefillHelperSession:
             wanted = {"layers": below, "from": int(capture[1])} if below else None
         try:
             prefix = self.adapter.prefix_state(cache, layers) if cache else None
-            feed = self.adapter.job_feed(self.lm, cache, tokens, grid, layers)
+            base_feed = self.adapter.job_feed(self.lm, cache, tokens, grid, layers)
+            feed = base_feed
+            if extra_feed:
+                extra = dict(extra_feed)
+
+                def merged(index, _base=base_feed):
+                    return {**(_base(index) if _base is not None else {}), **extra}
+
+                feed = merged
+
             job = self.client.submit(
                 tokens, grid, prefix, layers=layers, feed=feed, capture=wanted
             )
