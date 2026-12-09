@@ -199,9 +199,6 @@ class ControlServer:
                 "contracts": self.contracts,
                 "oqh": {t: 1 for t, versions in self.oqh.items() if 1 in versions},
                 "oqh_versions": {t: list(v) for t, v in self.oqh.items()},
-                # The host may hand over the text suffix after a media span;
-                # its positions carry the host's mRoPE delta (#139).
-                "vlm_suffix": True,
                 "gpus": found,
                 "gpu_error": error,
                 "reserve": RESERVE_BYTES,

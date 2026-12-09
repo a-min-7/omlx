@@ -59,6 +59,15 @@ def _is_qsa(item: Any) -> bool:
     return hasattr(item, "update_indexer")
 
 
+def _delta_value(delta: Any) -> int:
+    """The mRoPE delta of a feed pair, an evaluated array, or nothing."""
+    if delta is None:
+        return 0
+    if isinstance(delta, tuple):
+        return int(np.asarray(delta[0]).reshape(-1)[0])
+    return int(np.asarray(delta).reshape(-1)[0])
+
+
 def _positions(item: Any, length: int, position_delta: int = 0) -> mx.array:
     # Text-only prefill: positions continue from the cache offset. A text
     # suffix after media is moved by the mRoPE delta (#139).
@@ -256,6 +265,9 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
 
 
 class Qwen4ExpAdapter(StageAdapter):
+    # Runs a text suffix after a media span; its positions come with a delta.
+    supports_vlm_suffix = True
+
     model_types = ("qwen4_exp", "qwen4_moe")
     contract = 1
 
@@ -377,9 +389,7 @@ class Qwen4ExpAdapter(StageAdapter):
                 layer.ple.ple_embedding.ngram_embedding.put(inputs, i)
         before = {i: c.offset for i, c in enumerate(cache) if _is_qsa(c)}
         delta_arr = inputs.get("delta") if inputs else None
-        position_delta = (
-            0 if delta_arr is None else int(np.asarray(delta_arr[0]).reshape(-1)[0])
-        )
+        position_delta = _delta_value(delta_arr)
         h = lm.model.embed_tokens(tokens)
         h = mx.tile(h, (1, 1, lm.model.args.hc_count))
         h = _run_layers(lm, h, tokens, layers, cache, position_delta)
@@ -389,7 +399,8 @@ class Qwen4ExpAdapter(StageAdapter):
         mx.eval(h, list(state.values()))
         boundary: Arrays = {"h": h}
         if delta_arr is not None:
-            boundary["delta"] = delta_arr
+            # The wire wants an evaluated array, not the feed's (data, dtype).
+            boundary["delta"] = wire.from_host(*delta_arr)
         return boundary, state
 
     def run_rest(
@@ -404,10 +415,7 @@ class Qwen4ExpAdapter(StageAdapter):
         capture: Capture | None = None,
         **kwargs: Any,
     ) -> Any:
-        delta_arr = boundary.get("delta")
-        position_delta = (
-            0 if delta_arr is None else int(np.asarray(delta_arr[0]).reshape(-1)[0])
-        )
+        position_delta = _delta_value(boundary.get("delta"))
         h = _run_layers(
             lm, boundary["h"], tokens, _layers(lm)[k:], cache[k:], position_delta
         )

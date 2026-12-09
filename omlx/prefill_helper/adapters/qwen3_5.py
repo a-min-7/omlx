@@ -115,6 +115,15 @@ def _missing(lm: Any, path: str | Path, resident: Callable[[str], bool]) -> list
     return [n for n in names if resident(n) and _layout(n) not in stored]
 
 
+def _delta_value(delta: Any) -> int:
+    """The mRoPE delta of a feed pair, an evaluated array, or nothing."""
+    if delta is None:
+        return 0
+    if isinstance(delta, tuple):
+        return int(np.asarray(delta[0]).reshape(-1)[0])
+    return int(np.asarray(delta).reshape(-1)[0])
+
+
 def _run_layers(
     lm: Any,
     h: mx.array,
@@ -176,6 +185,9 @@ def _cache_state(i: int, item: Any, since: int) -> Arrays:
 
 
 class Qwen35Adapter(StageAdapter):
+    # Runs a text suffix after a media span; its positions come with a delta.
+    supports_vlm_suffix = True
+
     model_types = ("qwen3_5", "qwen3_5_moe")
     contract = 1
     captures_layers = True
@@ -283,9 +295,7 @@ class Qwen35Adapter(StageAdapter):
         rope = inputs.get("rope") if inputs else None
         frequencies = None if rope is None else wire.from_host(*rope)
         delta_arr = inputs.get("delta") if inputs else None
-        position_delta = (
-            0 if delta_arr is None else int(np.asarray(delta_arr[0]).reshape(-1)[0])
-        )
+        position_delta = _delta_value(delta_arr)
         h = _run_layers(
             lm,
             lm.model.embed_tokens(tokens),
@@ -303,8 +313,9 @@ class Qwen35Adapter(StageAdapter):
             # They travel on with the hidden state for a helper's next stage.
             boundary["rope"] = frequencies
         if delta_arr is not None:
-            # The later layers run on this Mac with the same delta.
-            boundary["delta"] = delta_arr
+            # The later layers run on this Mac with the same delta; the wire
+            # wants an evaluated array, not the feed's (data, dtype) pair.
+            boundary["delta"] = wire.from_host(*delta_arr)
         mx.eval(h, list(state.values()), list(capture.out.values()) if capture else [])
         return boundary, state
 
@@ -320,10 +331,7 @@ class Qwen35Adapter(StageAdapter):
         capture: Capture | None = None,
         **kwargs: Any,
     ) -> Any:
-        delta_arr = boundary.get("delta")
-        position_delta = (
-            0 if delta_arr is None else int(np.asarray(delta_arr[0]).reshape(-1)[0])
-        )
+        position_delta = _delta_value(boundary.get("delta"))
         h = _run_layers(
             lm,
             boundary["h"],

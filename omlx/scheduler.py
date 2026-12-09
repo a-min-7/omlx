@@ -7320,6 +7320,12 @@ class Scheduler:
             or not session.accepts(len(tokens) - 1)
         ):
             return False
+        if extra_feed and "delta" in extra_feed:
+            # A text suffix after media: this Mac's later layers and a no-job
+            # fallback both bind positions from the request's delta.
+            request.rope_deltas = float(
+                np.asarray(extra_feed["delta"][0]).reshape(-1)[0]
+            )
         state = self._begin_prefill(request, tokens, cache)
         state.sampler = sampler
         state.sm = self._stop_sequences_for_insert(request)
@@ -14430,12 +14436,31 @@ class Scheduler:
                         and len(rest) - 1 >= MIN_TOKENS
                         and self._prefill_helper.accepts(len(rest) - 1)
                     ):
-                        prefix_cache, _ = self._do_external_prefill(
-                            request,
-                            tokens_to_process[: cut + 1],
-                            cache_to_use,
-                            vlm_embeds=vlm_embeds,
-                        )
+                        # The span prefill reports progress and honours aborts
+                        # through the same temp UID the normal path uses.
+                        temp_uid = id(request)
+                        self.request_id_to_uid[request.request_id] = temp_uid
+                        self.uid_to_request_id[temp_uid] = request.request_id
+                        try:
+                            prefix_cache, _ = self._do_external_prefill(
+                                request,
+                                tokens_to_process[: cut + 1],
+                                cache_to_use,
+                                vlm_embeds=vlm_embeds,
+                            )
+                        except _PrefillAbortedError:
+                            self._cleanup_prefill_abort_request(
+                                request, temp_uid=temp_uid
+                            )
+                            continue
+                        except _PrefillEvictionNeeded as e:
+                            self.uid_to_request_id.pop(temp_uid, None)
+                            self.request_id_to_uid.pop(request.request_id, None)
+                            self._pause_for_prefill_eviction(request, e.request)
+                            break
+                        finally:
+                            self.uid_to_request_id.pop(temp_uid, None)
+                            self.request_id_to_uid.pop(request.request_id, None)
                         delta = Scheduler._vlm_suffix_delta(self.model)
                         if Scheduler._start_helper_prefill(
                             self, request, rest, prefix_cache, sampler,

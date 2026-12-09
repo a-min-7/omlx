@@ -379,6 +379,9 @@ def main(argv: list[str] | None = None) -> int:
         "warm_seconds": warm_seconds,
         "active_gib": mx.get_active_memory() / 2**30,
         "device": info.get("device_name", ""),
+        # Only the adapters that apply the media position delta may take a
+        # text suffix after an image (#139).
+        "vlm_suffix": bool(getattr(adapter, "supports_vlm_suffix", False)),
     }
     marker = _write_marker(
         {

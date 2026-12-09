@@ -1277,6 +1277,21 @@ def test_manager_starts_a_new_helper_from_the_saved_speeds(tmp_path):
     a8.close()
 
 
+def test_only_the_media_families_advertise_the_suffix():
+    """The capability lives on the adapter the data hello reports."""
+    assert adapter_for("qwen3_5_moe").supports_vlm_suffix is True
+    assert adapter_for("qwen4_moe").supports_vlm_suffix is True
+    assert not getattr(adapter_for("deepseek_v41"), "supports_vlm_suffix", False)
+
+
+def test_the_delta_value_reads_both_forms():
+    from omlx.prefill_helper.adapters.qwen3_5 import _delta_value
+
+    assert _delta_value(None) == 0
+    assert _delta_value((np.array([5], np.int32), "int32")) == 5
+    assert _delta_value(mx.array([7])) == 7
+
+
 def test_qwen4_suffix_positions_carry_the_delta():
     """The host's later layers see the same mRoPE delta as the helper's."""
     from omlx.prefill_helper.adapters.qwen4_exp import _positions as qwen4_positions
