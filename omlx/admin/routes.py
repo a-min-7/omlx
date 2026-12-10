@@ -2744,6 +2744,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                 model_info.get("estimated_size", 0)
             ),
             "actual_size": model_info.get("actual_size") or 0,
+            "headroom": model_info.get("headroom"),
             "actual_size_formatted": (
                 format_size(model_info.get("actual_size", 0))
                 if model_info.get("actual_size")
@@ -7920,6 +7921,7 @@ def _build_active_models_data() -> dict:
                     model_info.get("estimated_size", 0)
                 ),
                 "actual_size": model_info.get("actual_size") or 0,
+                "headroom": model_info.get("headroom"),
                 "actual_size_formatted": (
                     format_size(model_info.get("actual_size", 0))
                     if model_info.get("actual_size")
