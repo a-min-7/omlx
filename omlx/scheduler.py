@@ -5801,9 +5801,7 @@ class Scheduler:
         if soft_base <= 0 or hard_cap <= 0 or requested <= 0:
             return requested
 
-        current = self._current_usage_bytes(
-            refresh_mlx_active=refresh_mlx_active
-        )
+        current = self._current_usage_bytes(refresh_mlx_active=refresh_mlx_active)
         min_chunk = max(1, self._prefill_min_chunk_tokens)
         # Conservative per-token peak growth (measured-last / EWMA / static, ×
         # safety) — see _predicted_chunk_transient. Anchored on the most recent
