@@ -172,7 +172,7 @@ async def test_one_warning_per_load_and_requests_do_not_repricing(tmp_path, capl
     assert len(_headroom_warnings()) == 1
 
 
-def test_the_second_half_of_the_decision_site_can_refuse(caplog):
+def test_the_second_half_of_the_decision_site_can_refuse():
     """Speed priority skips the adaptive shrink; the safety guard still refuses.
 
     Before the change the load price stopped at _adaptive_chunk_size, which in
@@ -182,8 +182,6 @@ def test_the_second_half_of_the_decision_site_can_refuse(caplog):
     scheduler = _scheduler()
     _guard_at(scheduler)
     scheduler._prefill_speed_priority = True
-    loaded = _entry("Qwen4", SimpleNamespace(scheduler=scheduler), 22 * GIB)
-    pool = _pool_with(loaded, _entry(RESIDENT, SimpleNamespace(), 21 * GIB))
 
     with (
         patch.object(
