@@ -1938,6 +1938,10 @@ _DECODE_STALL_TARGET_MS = 500.0
 _CONTENDED_PREFILL_CHUNK = 512
 _CONTENDED_CHUNK_FLOOR = 256  # below this, per-chunk overheads dominate
 _HELPER_FIRST_CHUNK_HALVINGS = 2
+# The cold long prompt a load-time headroom price is sized against: long
+# enough that its first chunk is the normal grid step, short enough that the
+# question stays "one chunk", not "a whole prompt".
+_LOAD_HEADROOM_PROMPT_TOKENS = 8192
 # A helper chunk is only taken once it has arrived; the timeout guards a take
 # that finds the frame queue empty after all.
 _HELPER_TAKE_TIMEOUT_S = 120.0
@@ -5743,6 +5747,7 @@ class Scheduler:
         kv_len: int = 0,
         gathered_core: bool = False,
         probe: bool = False,
+        refresh_mlx_active: bool = True,
     ) -> int:
         """Size the next prefill chunk so its predicted peak stays under a
         safety margin below the hard cap.
@@ -5783,6 +5788,10 @@ class Scheduler:
                 log identification.
             kv_len: Current context span (base/cached + processed tokens)
                 used for the first-chunk static peak-growth estimate.
+            refresh_mlx_active: Read live MLX counters (the MLX executor
+                thread only). Off-executor callers such as the load-time
+                headroom price pass False and use the cached sample plus the
+                live footprint, like the early preflight.
 
         Returns:
             The chunk size to actually process (>= 1, <= requested).
@@ -5792,7 +5801,9 @@ class Scheduler:
         if soft_base <= 0 or hard_cap <= 0 or requested <= 0:
             return requested
 
-        current = self._current_usage_bytes()
+        current = self._current_usage_bytes(
+            refresh_mlx_active=refresh_mlx_active
+        )
         min_chunk = max(1, self._prefill_min_chunk_tokens)
         # Conservative per-token peak growth (measured-last / EWMA / static, ×
         # safety) — see _predicted_chunk_transient. Anchored on the most recent
@@ -5941,6 +5952,38 @@ class Scheduler:
                 band_ratio,
             )
         return n
+
+    def prefill_load_headroom(self, prompt_tokens: int | None = None) -> dict:
+        """Price one normal prefill chunk against the host guard at load time.
+
+        Answers the question admission answers in ``_plan_helper_chunk``: with
+        the resident set as it is now, would the guard admit the first chunk
+        of a cold long prompt? It calls the guard's own sizing path
+        (``_adaptive_chunk_size``) as a probe, so no eviction pause or notice
+        fires, and reads the cached MLX sample plus the live footprint because
+        it runs off the MLX executor thread (like the early preflight).
+
+        Returns ``requested_tokens``/``allowed_tokens``/``shortfall_tokens``
+        and ``admits_one_chunk``; the guard's units are tokens, so the
+        shortfall is the same unit as ``memory guard allows N of M tokens``.
+        """
+        prompt = max(1, int(prompt_tokens or _LOAD_HEADROOM_PROMPT_TOKENS))
+        requested = Scheduler._first_chunk_tokens(self, prompt)
+        allowed = self._adaptive_chunk_size(
+            requested,
+            request_id="load-headroom",
+            loop_label="load_headroom",
+            kv_len=0,
+            probe=True,
+            refresh_mlx_active=False,
+        )
+        allowed = max(1, min(int(allowed), requested))
+        return {
+            "requested_tokens": requested,
+            "allowed_tokens": allowed,
+            "shortfall_tokens": requested - allowed,
+            "admits_one_chunk": allowed >= requested,
+        }
 
     def get_cached_mlx_active_memory_bytes(self) -> int:
         """Return the last MLX active-memory sample taken on the executor."""
@@ -7356,15 +7399,26 @@ class Scheduler:
         self._prefill_states[request.request_id] = state
         return True
 
+    def _chunk_step_tokens(
+        self, processed: int, remaining: int, grid_len: int
+    ) -> int:
+        """The grid's next step: the base step, halved for a non-MoE first
+        chunk, never below the contended floor, never past *remaining*."""
+        step = self._base_prefill_step_size(processed, remaining)
+        if not self.config.moe_offload_active:
+            short = step >> max(0, _HELPER_FIRST_CHUNK_HALVINGS - grid_len)
+            step = min(max(short, _CONTENDED_CHUNK_FLOOR), step)
+        return min(step, remaining)
+
+    def _first_chunk_tokens(self, remaining: int) -> int:
+        """The first chunk a cold long prompt grids to, before its boundary."""
+        return Scheduler._chunk_step_tokens(self, 0, remaining, 0)
+
     def _helper_chunk_grid(self, state: _PrefillState) -> list[int]:
         grid, processed = [], 0
         remaining = int(state.tokens_remaining.shape[1])
         while remaining > 0:
-            step = self._base_prefill_step_size(processed, remaining)
-            if not self.config.moe_offload_active:
-                short = step >> max(0, _HELPER_FIRST_CHUNK_HALVINGS - len(grid))
-                step = min(max(short, _CONTENDED_CHUNK_FLOOR), step)
-            n = min(step, remaining)
+            n = Scheduler._chunk_step_tokens(self, processed, remaining, len(grid))
             cache_tokens = state.base_size + processed
             if state.boundary_enabled and state.block_size > 0:
                 n = clamp_prefill_chunk_to_boundary(

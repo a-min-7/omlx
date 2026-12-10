@@ -378,6 +378,7 @@ class EngineEntry:
     estimated_size: int  # Pre-calculated from safetensors (bytes)
     text_only_size: int = 0  # Language-only estimate for VLM checkpoints (0 = n/a)
     actual_size: int | None = None  # Observed process-memory delta after load settles
+    load_headroom: dict | None = None  # Priced once per load; None until loaded
     runtime_estimated_size: int | None = None  # Includes active load-time variants
     runtime_settle_size: int | None = None  # Excludes K2 ANE storage
     config_model_type: str = (
@@ -3416,6 +3417,71 @@ class EnginePool:
         except AttributeError:
             return None
 
+    def _resident_heavy_models(self, exclude_model_id: str = "") -> list:
+        """Loaded LLM/VLM models and their resident size, heaviest first."""
+        residents = []
+        for mid, entry in self._entries.items():
+            if mid == exclude_model_id or entry.engine is None or entry.is_helper:
+                continue
+            if entry.model_type not in ("llm", "vlm"):
+                continue
+            size = (
+                entry.actual_size
+                or entry.runtime_settle_size
+                or entry.estimated_size
+                or 0
+            )
+            residents.append({"model_id": mid, "bytes": int(size)})
+        residents.sort(key=lambda row: row["bytes"], reverse=True)
+        return residents
+
+    def _record_load_headroom(self, entry: EngineEntry) -> None:
+        """Price one normal prefill chunk once per load; warn when it is short.
+
+        Called only from ``_load_engine``'s success path, so the warning is
+        per load and not per request. A pricing failure never fails the load:
+        the check is advisory, and ``headroom`` stays None instead of lying.
+        """
+        scheduler = self._resolve_scheduler_from_engine(entry.engine)
+        price = getattr(scheduler, "prefill_load_headroom", None)
+        if not callable(price):
+            entry.load_headroom = None
+            return
+        try:
+            headroom = price()
+        except Exception:  # noqa: BLE001 - advisory only
+            logger.warning(
+                "Could not price the prefill headroom for '%s'",
+                entry.model_id,
+                exc_info=True,
+            )
+            entry.load_headroom = None
+            return
+        residents = self._resident_heavy_models(exclude_model_id=entry.model_id)
+        headroom["resident_models"] = residents
+        entry.load_headroom = headroom
+        if headroom.get("admits_one_chunk"):
+            return
+        named = (
+            ", ".join(
+                "%s (%s)" % (row["model_id"], format_size(row["bytes"]))
+                for row in residents
+            )
+            or "no other model"
+        )
+        logger.warning(
+            "Prefill headroom for '%s' is short: the memory guard admits %d of "
+            "%d tokens for one normal prefill chunk (%d short) with %s "
+            "resident; long prompts on '%s' will fall back to this Mac's "
+            "prefill.",
+            entry.model_id,
+            headroom["allowed_tokens"],
+            headroom["requested_tokens"],
+            headroom["shortfall_tokens"],
+            named,
+            entry.model_id,
+        )
+
     def _is_idle_for_prefill_eviction(self, entry: EngineEntry) -> bool:
         engine = entry.engine
         if engine is None or entry.is_pinned or entry.is_loading or entry.in_use > 0:
@@ -4047,6 +4113,7 @@ class EnginePool:
         entry.engine = None
         entry.last_access = 0.0
         entry.actual_size = None
+        entry.load_headroom = None
         entry.abort_requested = False
         entry.pending_unload_reason = None
         entry.pending_unload_allow_pinned = False
@@ -4923,6 +4990,10 @@ class EnginePool:
                 f"full model: {format_size(entry.estimated_size)}, "
                 f"total: {format_size(self._current_model_memory)})"
             )
+
+            # One price per successful load: would the guard admit one normal
+            # prefill chunk with the resident set the load just created?
+            self._record_load_headroom(entry)
         except asyncio.CancelledError:
             if not load_completed:
                 self._schedule_failed_load_reclaim(model_id, pre_load_memory)
@@ -5072,6 +5143,7 @@ class EnginePool:
                         else None
                     ),
                     "actual_size": actual_size,
+                    "headroom": e.load_headroom,
                     "external_engine": external_engine,
                     "pinned": e.is_pinned,
                     "engine_type": e.engine_type,

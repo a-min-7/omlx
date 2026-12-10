@@ -4172,6 +4172,7 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
             "status": "ok",
             "model_id": model_id,
             "message": f"Already loaded: {model_id}",
+            "headroom": getattr(entry, "load_headroom", None),
         }
 
     try:
@@ -4193,7 +4194,13 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
-    return {"status": "ok", "model_id": model_id, "message": f"Loaded {model_id}"}
+    loaded = _server_state.engine_pool.get_entry(model_id)
+    return {
+        "status": "ok",
+        "model_id": model_id,
+        "message": f"Loaded {model_id}",
+        "headroom": getattr(loaded, "load_headroom", None),
+    }
 
 
 # =============================================================================
