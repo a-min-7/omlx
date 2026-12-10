@@ -215,8 +215,10 @@ def test_the_second_half_shrinks_under_speed_priority():
     ):
         headroom = scheduler.prefill_load_headroom()
 
+    # cap = 12 GiB x 0.90 = 10.8 GiB; current 10.4 GiB leaves 0.4 GiB, which
+    # at 2 MiB/token is 192 tokens on the 32-token grid.
     assert headroom["requested_tokens"] == 1024
-    assert headroom["allowed_tokens"] == 512
+    assert headroom["allowed_tokens"] == 192
     assert headroom["admits_one_chunk"] is False
 
 
