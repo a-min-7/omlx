@@ -3047,6 +3047,7 @@ async def load_model(
             "status": "ok",
             "model_id": model_id,
             "message": f"Already loaded: {model_id}",
+            "headroom": getattr(entry, "load_headroom", None),
         }
     if entry.is_loading:
         raise HTTPException(
@@ -3068,7 +3069,13 @@ async def load_model(
         raise HTTPException(status_code=500, detail=str(e))
 
     logger.info(f"Manually loaded model: {model_id}")
-    return {"status": "ok", "model_id": model_id, "message": f"Loaded {model_id}"}
+    loaded = engine_pool.get_entry(model_id)
+    return {
+        "status": "ok",
+        "model_id": model_id,
+        "message": f"Loaded {model_id}",
+        "headroom": getattr(loaded, "load_headroom", None),
+    }
 
 
 @router.get("/api/models/{model_id}/moe-offload-fit")
