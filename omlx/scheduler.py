@@ -5582,18 +5582,19 @@ class Scheduler:
                     requested_tokens=min_chunk,
                     reason="prefill_safety_cap",
                 )
-            logger.warning(
-                "[guard:%s] context too large at progress=%d kv_len=%d: "
-                "%.2fGB + min-chunk transient exceeds prefill safety cap "
-                "%.2fGB (%d%% of effective ceiling %.2fGB)",
-                loop_label,
-                progress,
-                kv_len,
-                current / 1024**3,
-                cap / 1024**3,
-                round(margin * 100),
-                base_cap / 1024**3,
-            )
+            if not probe:
+                logger.warning(
+                    "[guard:%s] context too large at progress=%d kv_len=%d: "
+                    "%.2fGB + min-chunk transient exceeds prefill safety cap "
+                    "%.2fGB (%d%% of effective ceiling %.2fGB)",
+                    loop_label,
+                    progress,
+                    kv_len,
+                    current / 1024**3,
+                    cap / 1024**3,
+                    round(margin * 100),
+                    base_cap / 1024**3,
+                )
             # Instrumentation for the qwen35 memory-guard investigation
             # (docs/qwen35-hardening-and-optimization.md Phase 0.1): the
             # admission bound is dominated near the ceiling by terms that
@@ -5611,15 +5612,17 @@ class Scheduler:
                 if self.memory_monitor is not None
                 else 0.0
             )
-            logger.warning(
-                "[guard:%s] admission terms: current=%.2fGB predicted_transient=%.2fGB "
-                "observed_max_bytes=%.2fGB ane_prefill_transient_bytes=%.2fGB",
-                loop_label,
-                current / 1024**3,
-                min_transient / 1024**3,
-                observed_max / 1024**3,
-                ane_reservation / 1024**3,
-            )
+            if not probe:
+                logger.warning(
+                    "[guard:%s] admission terms: current=%.2fGB "
+                    "predicted_transient=%.2fGB observed_max_bytes=%.2fGB "
+                    "ane_prefill_transient_bytes=%.2fGB",
+                    loop_label,
+                    current / 1024**3,
+                    min_transient / 1024**3,
+                    observed_max / 1024**3,
+                    ane_reservation / 1024**3,
+                )
             binding_str, advice = describe_ceiling_binding(
                 static=self._memory_static_ceiling_bytes,
                 # See _preflight_safety_rejection: the abort limit this cap
@@ -5968,12 +5971,16 @@ class Scheduler:
     def prefill_load_headroom(self, prompt_tokens: int | None = None) -> dict:
         """Price one normal prefill chunk against the host guard at load time.
 
-        Answers the question admission answers in ``_plan_helper_chunk``: with
-        the resident set as it is now, would the guard admit the first chunk
-        of a cold long prompt? It calls the guard's own sizing path
-        (``_adaptive_chunk_size``) as a probe, so no eviction pause or notice
-        fires, and reads the cached MLX sample plus the live footprint because
-        it runs off the MLX executor thread (like the early preflight).
+        Answers the question admission answers in ``_plan_helper_chunk``, for
+        the resident set as it is now: would the guard admit the first chunk of
+        a cold long prompt? It calls the guard's own sizing path
+        (``_adaptive_chunk_size``) and its safety half
+        (``_guard_prefill_chunk_route``), both as probes — no reclaim, no pool
+        wait, no eviction request, no guard warnings — and reads the cached MLX
+        sample plus the live footprint because it runs off the MLX executor.
+        A refusal therefore means "with the current resident set"; a real
+        request may still reclaim pooled memory or have an idle model evicted
+        and then admit.
 
         Returns ``requested_tokens``/``allowed_tokens``/``shortfall_tokens``
         and ``admits_one_chunk``; the guard's units are tokens, so the
@@ -6022,9 +6029,10 @@ class Scheduler:
         )
         refused = False
         try:
-            # The second half of the decision site, exactly as
-            # _plan_helper_chunk runs it: the safety cap can still shrink the
-            # chunk in speed-priority mode, where the adaptive step does not.
+            # The safety half admission runs after the adaptive step: the cap
+            # can still shrink the chunk in speed-priority mode, where the
+            # adaptive step does not. Priced without reclaim or eviction, so a
+            # real request may free memory and then admit where this refuses.
             allowed, _ = Scheduler._guard_prefill_chunk_route(
                 self,
                 allowed,

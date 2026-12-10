@@ -3484,7 +3484,7 @@ class EnginePool:
             "Prefill headroom for '%s' is short: the memory guard admits %d of "
             "%d tokens for one normal prefill chunk (%d short) with %s "
             "resident; long prompts on '%s' will fall back to this Mac's "
-            "prefill.",
+            "prefill unless memory is freed.",
             entry.model_id,
             headroom["allowed_tokens"],
             headroom["requested_tokens"],
