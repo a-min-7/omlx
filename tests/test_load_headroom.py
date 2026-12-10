@@ -78,9 +78,9 @@ def test_a_short_chunk_warns_once_naming_the_resident_model(caplog):
     with (
         patch("omlx.scheduler.get_phys_footprint", return_value=int(10.4 * GIB)),
         patch("omlx.scheduler.mx.get_active_memory", return_value=0) as active,
+        caplog.at_level(logging.WARNING, logger="omlx.engine_pool"),
     ):
-        with caplog.at_level(logging.WARNING, logger="omlx.engine_pool"):
-            EnginePool._record_load_headroom(pool, loaded)
+        EnginePool._record_load_headroom(pool, loaded)
 
     # Off the MLX executor the guard reads the cached sample, not MLX itself.
     assert active.called is False
@@ -111,9 +111,9 @@ def test_a_chunk_that_fits_is_silent(caplog):
     with (
         patch("omlx.scheduler.get_phys_footprint", return_value=int(5.0 * GIB)),
         patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        caplog.at_level(logging.WARNING, logger="omlx.engine_pool"),
     ):
-        with caplog.at_level(logging.WARNING, logger="omlx.engine_pool"):
-            EnginePool._record_load_headroom(pool, loaded)
+        EnginePool._record_load_headroom(pool, loaded)
 
     headroom = loaded.load_headroom
     assert headroom["requested_tokens"] == 1024
@@ -155,19 +155,17 @@ async def test_one_warning_per_load_and_requests_do_not_repricing(tmp_path, capl
         patch("omlx.engine_pool.BatchedEngine", return_value=engine),
         patch("omlx.scheduler.get_phys_footprint", return_value=int(10.4 * GIB)),
         patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        caplog.at_level(logging.WARNING, logger="omlx.engine_pool"),
     ):
-        with caplog.at_level(logging.WARNING, logger="omlx.engine_pool"):
-            await pool._load_engine("model-a")
+        await pool._load_engine("model-a")
 
-            headroom = pool.get_entry("model-a").load_headroom
-            assert headroom["admits_one_chunk"] is False
-            assert headroom["allowed_tokens"] == 512
-            assert [row["model_id"] for row in headroom["resident_models"]] == [
-                RESIDENT
-            ]
-            assert len(_headroom_warnings()) == 1
+        headroom = pool.get_entry("model-a").load_headroom
+        assert headroom["admits_one_chunk"] is False
+        assert headroom["allowed_tokens"] == 512
+        assert [row["model_id"] for row in headroom["resident_models"]] == [RESIDENT]
+        assert len(_headroom_warnings()) == 1
 
-            await pool.get_engine("model-a")
-            await pool.get_engine("model-a")
+        await pool.get_engine("model-a")
+        await pool.get_engine("model-a")
 
     assert len(_headroom_warnings()) == 1
