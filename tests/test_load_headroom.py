@@ -132,34 +132,42 @@ def _mock_model_dir(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_priced_once_per_load_and_requests_do_not_repricing(tmp_path):
-    """The price is taken at load; two requests through the engine do not repeat it."""
+async def test_one_warning_per_load_and_requests_do_not_repricing(tmp_path, caplog):
+    """A full load warns once; two requests through the engine do not repeat it."""
     pool = EnginePool()
     pool._get_final_ceiling = lambda: 10 * GIB
     pool.discover_models(str(_mock_model_dir(tmp_path)))
+    # The #132 shape: a heavy model already resident beside the incoming one.
+    resident = _entry(RESIDENT, SimpleNamespace(scheduler=None), 21 * GIB)
+    pool._entries[RESIDENT] = resident
 
     engine = MagicMock()
     engine.start = AsyncMock()
     engine.stop = AsyncMock()
-    # A real scheduler whose guard is disabled (caps unset) admits the chunk,
-    # so the load is silent and the entry still carries the fact.
-    engine.scheduler = _scheduler()
+    scheduler = _scheduler()
+    _guard_at(scheduler)
+    engine.scheduler = scheduler
 
-    calls = []
-    original = pool._record_load_headroom
+    def _headroom_warnings():
+        return [r for r in caplog.records if "Prefill headroom" in r.getMessage()]
 
-    def counting(entry):
-        calls.append(entry.model_id)
-        return original(entry)
+    with (
+        patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+        patch("omlx.scheduler.get_phys_footprint", return_value=int(10.4 * GIB)),
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+    ):
+        with caplog.at_level(logging.WARNING, logger="omlx.engine_pool"):
+            await pool._load_engine("model-a")
 
-    pool._record_load_headroom = counting
+            headroom = pool.get_entry("model-a").load_headroom
+            assert headroom["admits_one_chunk"] is False
+            assert headroom["allowed_tokens"] == 512
+            assert [row["model_id"] for row in headroom["resident_models"]] == [
+                RESIDENT
+            ]
+            assert len(_headroom_warnings()) == 1
 
-    with patch("omlx.engine_pool.BatchedEngine", return_value=engine):
-        await pool._load_engine("model-a")
-        assert calls == ["model-a"]
-        assert pool.get_entry("model-a").load_headroom is not None
+            await pool.get_engine("model-a")
+            await pool.get_engine("model-a")
 
-        await pool.get_engine("model-a")
-        await pool.get_engine("model-a")
-
-    assert calls == ["model-a"]
+    assert len(_headroom_warnings()) == 1
