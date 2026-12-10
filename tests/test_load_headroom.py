@@ -23,6 +23,7 @@ from omlx.engine_pool import EnginePool
 from omlx.scheduler import Scheduler, SchedulerConfig
 
 GIB = 1024**3
+MIB = 1024**2
 RESIDENT = "Qwen3.6-35B-A3B-oQ4-mtp"
 
 
@@ -169,3 +170,71 @@ async def test_one_warning_per_load_and_requests_do_not_repricing(tmp_path, capl
         await pool.get_engine("model-a")
 
     assert len(_headroom_warnings()) == 1
+
+
+def test_the_second_half_of_the_decision_site_can_refuse(caplog):
+    """Speed priority skips the adaptive shrink; the safety guard still refuses.
+
+    Before the change the load price stopped at _adaptive_chunk_size, which in
+    speed-priority mode returns the requested chunk untouched — a load could
+    report headroom while admission had already dropped the helper.
+    """
+    scheduler = _scheduler()
+    _guard_at(scheduler)
+    scheduler._prefill_speed_priority = True
+    loaded = _entry("Qwen4", SimpleNamespace(scheduler=scheduler), 22 * GIB)
+    pool = _pool_with(loaded, _entry(RESIDENT, SimpleNamespace(), 21 * GIB))
+
+    with (
+        patch.object(
+            scheduler, "_admission_transient_bound", return_value=int(2 * GIB)
+        ),
+        patch("omlx.scheduler.get_phys_footprint", return_value=int(10.4 * GIB)),
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+    ):
+        headroom = scheduler.prefill_load_headroom()
+
+    assert headroom["admits_one_chunk"] is False
+    assert headroom["allowed_tokens"] == 0
+
+
+def test_the_second_half_shrinks_under_speed_priority():
+    """The safety guard's shrink is the load-time answer, not the adaptive one."""
+    scheduler = _scheduler()
+    _guard_at(scheduler)
+    scheduler._prefill_speed_priority = True
+
+    with (
+        patch.object(
+            scheduler,
+            "_predicted_chunk_transient",
+            side_effect=lambda n, kv_len=0, gathered_core=False: n * 2 * MIB,
+        ),
+        patch("omlx.scheduler.get_phys_footprint", return_value=int(10.4 * GIB)),
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+    ):
+        headroom = scheduler.prefill_load_headroom()
+
+    assert headroom["requested_tokens"] == 1024
+    assert headroom["allowed_tokens"] == 512
+    assert headroom["admits_one_chunk"] is False
+
+
+def test_a_cold_prompt_is_boundary_clamped_when_the_cache_needs_snapshots():
+    """The price is the chunk admission would request, block clamp included."""
+    scheduler = _scheduler()
+    _guard_at(scheduler)
+    scheduler.config.paged_cache_block_size = 256
+    scheduler.block_aware_cache = object()
+    scheduler._model_has_unreconstructible_cache = lambda: False
+
+    with (
+        patch("omlx.scheduler.make_prompt_cache", return_value=[]),
+        patch("omlx.scheduler._prompt_cache_needs_snapshots", return_value=True),
+        patch("omlx.scheduler.get_phys_footprint", return_value=int(5.0 * GIB)),
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+    ):
+        headroom = scheduler.prefill_load_headroom()
+
+    assert headroom["requested_tokens"] == 256
+    assert headroom["admits_one_chunk"] is True

@@ -5523,6 +5523,8 @@ class Scheduler:
         request_id: str | None = None,
         gathered_core: bool = False,
         minimum_tokens: int = 0,
+        probe: bool = False,
+        refresh_mlx_active: bool = True,
     ) -> int:
         """Clamp/abort a prefill chunk so its predicted peak can never reach
         the physical Metal cap (the uncatchable async OOM crash).
@@ -5542,7 +5544,7 @@ class Scheduler:
             min_chunk = n_tokens
         else:
             min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
-        current = self._current_usage_bytes()
+        current = self._current_usage_bytes(refresh_mlx_active=refresh_mlx_active)
         if (
             current
             + self._admission_transient_bound(
@@ -5552,8 +5554,10 @@ class Scheduler:
         ):
             return n_tokens
 
-        # Predicted to breach — reclaim transients and re-measure once.
-        current = Scheduler._reclaim_settled_headroom(self)
+        # Predicted to breach — reclaim transients and re-measure once. A
+        # probe prices the chunk without reclaiming or waiting on the pool.
+        if not probe:
+            current = Scheduler._reclaim_settled_headroom(self)
         if self._prefill_speed_priority:
             # Allow smaller chunks when the full chunk exceeds the safety cap.
             min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
@@ -5967,20 +5971,70 @@ class Scheduler:
         """
         prompt = max(1, int(prompt_tokens or _LOAD_HEADROOM_PROMPT_TOKENS))
         requested = Scheduler._first_chunk_tokens(self, prompt)
+        # A cold prompt's first chunk is boundary-clamped whenever this model's
+        # cache layout needs snapshots. The predicate is per cache type, so a
+        # fresh cache answers it for every prompt (the same test _begin_prefill
+        # applies, minus the request).
+        block_size = int(getattr(self.config, "paged_cache_block_size", 0) or 0)
+        if (
+            block_size > 0
+            and self.block_aware_cache is not None
+            and not self._model_has_unreconstructible_cache()
+        ):
+            try:
+                boundary = _prompt_cache_needs_snapshots(
+                    make_prompt_cache(self.model)
+                )
+            except Exception:  # noqa: BLE001 - pricing must never block a load
+                boundary = False
+            if boundary:
+                requested = clamp_prefill_chunk_to_boundary(
+                    requested, cache_tokens=0, block_size=block_size
+                )
+        # Price the route admission would take for the same chunk, so a Qwen4
+        # gathered-core model is priced the way its first chunk will be.
+        qwen4_accounting = Scheduler._qwen4_prefill_accounting_enabled(self)
+
+        def qwen4_route(query_tokens: int) -> bool:
+            return qwen4_accounting and self._qwen4_text_gathered_pricing(
+                query_tokens=query_tokens, cache_tokens=0
+            )
+
+        gathered_core = qwen4_route(requested)
         allowed = self._adaptive_chunk_size(
             requested,
             request_id="load-headroom",
             loop_label="load_headroom",
             kv_len=0,
+            gathered_core=gathered_core,
             probe=True,
             refresh_mlx_active=False,
         )
-        allowed = max(1, min(int(allowed), requested))
+        refused = False
+        try:
+            # The second half of the decision site, exactly as
+            # _plan_helper_chunk runs it: the safety cap can still shrink the
+            # chunk in speed-priority mode, where the adaptive step does not.
+            allowed, _ = Scheduler._guard_prefill_chunk_route(
+                self,
+                allowed,
+                qwen4_route,
+                kv_len=0,
+                progress=0,
+                loop_label="load_headroom",
+                request_id=None,
+                probe=True,
+                refresh_mlx_active=False,
+            )
+        except (PrefillMemoryExceededError, _PrefillEvictionNeeded):
+            # Not even the guard's floor fits: admission would refuse.
+            allowed, refused = 0, True
+        allowed = max(0, min(int(allowed), requested))
         return {
             "requested_tokens": requested,
             "allowed_tokens": allowed,
             "shortfall_tokens": requested - allowed,
-            "admits_one_chunk": allowed >= requested,
+            "admits_one_chunk": not refused and allowed >= requested,
         }
 
     def get_cached_mlx_active_memory_bytes(self) -> int:
