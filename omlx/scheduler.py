@@ -5544,7 +5544,12 @@ class Scheduler:
             min_chunk = n_tokens
         else:
             min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
-        current = self._current_usage_bytes(refresh_mlx_active=refresh_mlx_active)
+        # The default path keeps the no-argument call shape, so stand-ins that
+        # replace this private read (tests, subclasses) keep working.
+        if refresh_mlx_active:
+            current = self._current_usage_bytes()
+        else:
+            current = self._current_usage_bytes(refresh_mlx_active=False)
         if (
             current
             + self._admission_transient_bound(
@@ -5805,7 +5810,12 @@ class Scheduler:
         if soft_base <= 0 or hard_cap <= 0 or requested <= 0:
             return requested
 
-        current = self._current_usage_bytes(refresh_mlx_active=refresh_mlx_active)
+        # The default path keeps the no-argument call shape, so stand-ins that
+        # replace this private read (tests, subclasses) keep working.
+        if refresh_mlx_active:
+            current = self._current_usage_bytes()
+        else:
+            current = self._current_usage_bytes(refresh_mlx_active=False)
         min_chunk = max(1, self._prefill_min_chunk_tokens)
         # Conservative per-token peak growth (measured-last / EWMA / static, ×
         # safety) — see _predicted_chunk_transient. Anchored on the most recent
