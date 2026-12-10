@@ -172,7 +172,7 @@ async def test_one_warning_per_load_and_requests_do_not_repricing(tmp_path, capl
     assert len(_headroom_warnings()) == 1
 
 
-def test_the_second_half_of_the_decision_site_can_refuse():
+def test_the_second_half_of_the_decision_site_can_refuse(caplog):
     """Speed priority skips the adaptive shrink; the safety guard still refuses.
 
     Before the change the load price stopped at _adaptive_chunk_size, which in
@@ -189,11 +189,14 @@ def test_the_second_half_of_the_decision_site_can_refuse():
         ),
         patch("omlx.scheduler.get_phys_footprint", return_value=int(10.4 * GIB)),
         patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        caplog.at_level(logging.WARNING, logger="omlx.scheduler"),
     ):
         headroom = scheduler.prefill_load_headroom()
 
     assert headroom["admits_one_chunk"] is False
     assert headroom["allowed_tokens"] == 0
+    # A probe is silent: the guard's refusal diagnostics stay for real requests.
+    assert not [r for r in caplog.records if "[guard:" in r.getMessage()]
 
 
 def test_the_second_half_shrinks_under_speed_priority():
