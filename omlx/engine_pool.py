@@ -3448,7 +3448,20 @@ class EnginePool:
             entry.load_headroom = None
             return
         try:
-            headroom = price()
+            # A pricer that returns the wrong shape fails here, where the
+            # load is still safe, rather than in the warning below.
+            priced = dict(price())
+            headroom = {
+                key: priced[key]
+                for key in (
+                    "requested_tokens",
+                    "allowed_tokens",
+                    "shortfall_tokens",
+                    "admits_one_chunk",
+                )
+            }
+            residents = self._resident_heavy_models(exclude_model_id=entry.model_id)
+            headroom["resident_models"] = residents
         except Exception:  # noqa: BLE001 - advisory only
             logger.warning(
                 "Could not price the prefill headroom for '%s'",
@@ -3457,14 +3470,12 @@ class EnginePool:
             )
             entry.load_headroom = None
             return
-        residents = self._resident_heavy_models(exclude_model_id=entry.model_id)
-        headroom["resident_models"] = residents
         entry.load_headroom = headroom
         if headroom.get("admits_one_chunk"):
             return
         named = (
             ", ".join(
-                "%s (%s)" % (row["model_id"], format_size(row["bytes"]))
+                f"{row['model_id']} ({format_size(row['bytes'])})"
                 for row in residents
             )
             or "no other model"
