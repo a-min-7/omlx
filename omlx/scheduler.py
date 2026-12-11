@@ -17,6 +17,7 @@ import gc
 import importlib
 import inspect
 import logging
+import os
 import threading
 import time
 from array import array
@@ -139,6 +140,7 @@ from .utils.metal_sync import (
 from .utils.proc_memory import (
     get_graphics_footprint,
     get_graphics_footprint_compressed,
+    get_lifetime_max_phys_footprint,
     get_phys_footprint,
 )
 from .utils.sampling import (
@@ -582,6 +584,11 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _env_flag(name: str) -> bool:
+    """Whether an OMLX_* environment switch is on ("1", "true", "yes", "on")."""
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 _MLX_ACTIVE_MEMORY_SAMPLE_STALE_S = 2.0
 
 
@@ -706,6 +713,44 @@ class _PrefillChunkPlan:
     started: float
     # The prefill helper ran the first layers (the time is only this Mac's).
     helper: bool = False
+
+
+@dataclass
+class _PrefillChunkRow:
+    """A decided long-prefill log row: pre-chunk fields, then the measured peak."""
+
+    request: Any
+    kv_len: int
+    chunk_tokens: int
+    kv_context_tokens: int
+    gathered_core: bool
+    loop_label: str
+    usage_snapshot: tuple[dict[str, int], str]
+    actual_peak: int = 0
+    phys_peak: int = 0
+    phys_peak_is_new: bool = False
+
+
+@dataclass
+class _PrefillWidthPlan:
+    """One request's fixed helper-chunk schedule and its predicted peak.
+
+    ``grid`` holds the unclamped widths planned for the span
+    ``[start_tokens, start_tokens + total_tokens)``; the submit path applies
+    boundary and stop clamps on top (which only ever narrow a chunk, so the
+    planned peak remains an upper bound). ``price`` is the plan's predicted
+    peak: projected ``current`` at the end of the span plus the exact KV
+    charge plus the widest planned chunk transient.
+    """
+
+    grid: tuple[int, ...]
+    price: int
+    start_tokens: int
+    total_tokens: int
+    kv_exact: int
+    current_submit: int
+    target: int
+    source: str = "submit"
 
 
 @dataclass
@@ -2155,6 +2200,12 @@ class SchedulerConfig:
     # charges the full prefill_step_size and prompts that would only fit
     # via throttled floor-size chunks are rejected upfront instead.
     prefill_speed_priority: bool = False
+    # M2 helper-chunk width ladder (default off). When on, a Qwen4-Exp
+    # helper chunk narrows from the fixed step to 3072 or 2048 when its
+    # projected peak would not fit the chunk target; every other model's
+    # path is untouched. Off is today's fixed-step grid.
+    # ``OMLX_PREFILL_WIDTH_LADDER=1`` overrides this at scheduler init.
+    prefill_width_ladder: bool = False
     # When True (default), prefill yields GPU time to running decodes:
     # prompts are force-chunked under contention, chunks are capped while
     # any engine decodes, and each chunk accrues a decode time debt repaid
@@ -2652,6 +2703,18 @@ class Scheduler:
         self._qwen4_wide_first_chunk = bool(self._qwen4_wide_prefill_step) and (
             self.config.moe_offload_active or not self._qwen4_ple_gathers_ahead()
         )
+        # M2: the width ladder is off unless the config says on or the
+        # window sets OMLX_PREFILL_WIDTH_LADDER — and it only ever applies
+        # to a Qwen4-Exp helper, so another model's path cannot move.
+        ladder_model_type = str(getattr(self.model, "model_type", "") or "")
+        if not ladder_model_type:
+            ladder_model_type = str(
+                getattr(getattr(self.model, "config", None), "model_type", "") or ""
+            )
+        self._prefill_width_ladder = (
+            bool(getattr(self.config, "prefill_width_ladder", False))
+            or _env_flag("OMLX_PREFILL_WIDTH_LADDER")
+        ) and is_qwen4_exp_model_type(ladder_model_type)
 
         self._align_paged_cache_block_size()
 
@@ -5349,6 +5412,22 @@ class Scheduler:
     # 256-token floor).
     _LONG_PREFILL_GRID_TOKENS: int = 32 * 1024
 
+    # --- M2: helper-chunk width ladder (setting-gated, default off) ------
+    # Widest first: today's Qwen4 helper grid runs the base step (4096 in
+    # production) per chunk.
+    _PREFILL_WIDTH_LADDER: tuple[int, ...] = (4096, 3072, 2048)
+    # Absolute jitter guard on every ladder fit test. The three measured
+    # first-crossing misses were 0.06 / 0.32 / 0.36 GiB (plan §2/§4, t4
+    # finding 18); 0.5 GiB covers them without making the guard stricter
+    # than the per-chunk gate.
+    _PREFILL_LADDER_MARGIN_BYTES: int = int(0.5 * 1024**3)
+    # STATED ASSUMPTION, not a model: measured 2026-12-11 at balanced /
+    # 4096-wide / solitary, `current` grew 1.81 GiB over 688k tokens
+    # (0.00263 GiB per 1k), doubled for the assumption's age, capped at
+    # 3.6 GiB. The window's own rows are the first thing to replace it.
+    _PREFILL_CREEP_GIB_PER_KTOKEN: float = 0.0053
+    _PREFILL_CREEP_CAP_BYTES: int = int(3.6 * 1024**3)
+
     _MEMORY_ADMISSION_STALL_TIMEOUT_S: float = 60.0
     _STORE_CACHE_ADMISSION_STALL_TIMEOUT_S: float = 60.0
 
@@ -6539,6 +6618,10 @@ class Scheduler:
         loop_label: str = "",
         kv_context_tokens: int | None = None,
         kv_exact: int | None = None,
+        usage_snapshot: tuple[dict[str, int], str] | None = None,
+        actual_peak: int = 0,
+        phys_peak: int = 0,
+        phys_peak_is_new: bool = False,
     ) -> None:
         """Emit one Stage A memory breakdown for a long prefill.
 
@@ -6563,6 +6646,23 @@ class Scheduler:
         few microseconds. Every MX read happens on the executor thread where
         the scheduler already samples them.
 
+        Two frames share the line, and the field names say which is which:
+        ``peak_gib`` is the admission frame (``current + predicted +
+        reservation``) that the partition closes on, while ``guard_peak_gib``
+        is the gate's own comparison (``current + predicted``) against
+        ``chunk_target_gib``. ``target_binding`` names the term that set the
+        target (``sched_limit_safety`` or ``abort_cap``).
+
+        A chunk row is emitted after its forward so it can carry the
+        measured peak: ``actual_peak_gib`` is ``mx.get_peak_memory()`` for
+        that chunk, ``actual_transient_gib`` the same peak minus the
+        pre-chunk active memory (the delta comparable to
+        ``predicted_transient_gib``), ``phys_peak_gib`` the process's
+        lifetime maximum ``phys_footprint`` after it, and ``phys_peak_new``
+        says whether this chunk set a new one. The usage snapshot and
+        ``current`` are captured *before* the forward, so the Stage A series
+        stays comparable. A packed forward logs the pack's peak on each row.
+
         Logging only: any failure is swallowed at debug level, because a
         broken diagnostic must never fail a prefill.
         """
@@ -6578,7 +6678,11 @@ class Scheduler:
                         gathered_core=gathered_core,
                     )
                 )
-            snapshot, branch = Scheduler._prefill_usage_snapshot(self)
+            snapshot, branch = (
+                usage_snapshot
+                if usage_snapshot is not None
+                else Scheduler._prefill_usage_snapshot(self)
+            )
             current = snapshot["current"]
             if kv_exact is None:
                 kv_exact = int(getattr(request, "_long_prefill_kv_exact", 0) or 0)
@@ -6621,9 +6725,11 @@ class Scheduler:
                 footprint_branch=branch == "footprint",
             )
             peak = current + int(predicted_transient) + reserved
+            guard_peak = current + int(predicted_transient)
             ceiling = max(0, int(getattr(self, "_memory_ceiling_bytes", 0) or 0))
             sched_limit = max(0, int(getattr(self, "_memory_hard_limit_bytes", 0) or 0))
             chunk_target = max(0, int(Scheduler._prefill_peak_target(self)))
+            target_binding = Scheduler._prefill_target_binding(self)
             abort_cap = max(0, int(Scheduler._prefill_abort_cap(self)))
             gib = float(1024**3)
             terms = getattr(self, "_memory_dynamic_ceiling_terms", None)
@@ -6645,7 +6751,10 @@ class Scheduler:
                 "request_kv=%.2f reusable_pool=%.2f other_transients=%.2f "
                 "reservation_deduction=%.2f unaccounted=%.2f} "
                 "request_kv_est_gib=%.2f kv_exact_gib=%.2f "
-                "predicted_transient_gib=%.2f chunk_target_gib=%.2f "
+                "predicted_transient_gib=%.2f actual_peak_gib=%.2f "
+                "actual_transient_gib=%.2f phys_peak_gib=%.2f "
+                "phys_peak_new=%s guard_peak_gib=%.2f "
+                "chunk_target_gib=%.2f target_binding=%s "
                 "ceiling_gib=%.2f sched_limit_gib=%.2f abort_cap_gib=%.2f "
                 "reserved_gib=%.2f hot_cache_gib=%.2f active_gib=%.2f "
                 "pool_gib=%.2f phys_gib=%.2f unreleased_graphics_gib=%.2f "
@@ -6669,7 +6778,13 @@ class Scheduler:
                 request_kv_est / gib,
                 kv_exact / gib,
                 int(predicted_transient) / gib,
+                max(int(actual_peak), 0) / gib,
+                max(int(actual_peak) - int(snapshot["active"]), 0) / gib,
+                max(int(phys_peak), 0) / gib,
+                "yes" if phys_peak_is_new else "no",
+                guard_peak / gib,
                 chunk_target / gib,
+                target_binding,
                 ceiling / gib,
                 sched_limit / gib,
                 abort_cap / gib,
@@ -7022,6 +7137,24 @@ class Scheduler:
         abort_cap = self._prefill_abort_cap()
         return min(safe_target, abort_cap) if abort_cap > 0 else safe_target
 
+    def _prefill_target_binding(self) -> str:
+        """Which term sets ``_prefill_peak_target``: limit x safety or abort cap."""
+        hard_cap = self._memory_hard_limit_bytes
+        if hard_cap <= 0:
+            return "none"
+        headroom_safety = getattr(self, "_prefill_headroom_safety", None)
+        if headroom_safety is None:
+            headroom_safety = Scheduler._PREFILL_HEADROOM_SAFETY
+        safe_target = int(hard_cap * headroom_safety)
+        abort_cap = self._prefill_abort_cap()
+        if abort_cap <= 0:
+            return "sched_limit_safety"
+        if abort_cap < safe_target:
+            return "abort_cap"
+        if abort_cap == safe_target:
+            return "tie"
+        return "sched_limit_safety"
+
     @contextmanager
     def _chunk_backpressure(self):
         """Hold MLX memory at the prefill peak target while a chunk runs.
@@ -7306,6 +7439,13 @@ class Scheduler:
         shrinks, see ``PagedCacheManager._grow_blocks``), so it is deliberately
         not attempted here — it would drop reusable prefix-cache entries for no
         memory benefit.
+
+        The measurement point matters: this runs on the mid-chunk
+        abort/reclaim path, where the just-finished forward's transients are
+        resident. The per-chunk gate (``_adaptive_chunk_size``) samples
+        ``current`` at the chunk boundary *after* the previous chunk's flush,
+        so the 42.8GB figure is a ceiling on what a reclaim can recover at
+        the abort — not a price the gate ever sees.
 
         Returns:
             ``max(active, phys_footprint)`` after reclaim.
@@ -7897,7 +8037,314 @@ class Scheduler:
         """The first chunk a cold long prompt grids to, before its boundary."""
         return Scheduler._chunk_step_tokens(self, 0, remaining, 0)
 
+    # --- M2: helper-chunk width ladder (setting-gated, default off) ------
+
+    def _ladder_creep_bytes(self, context_tokens: int, start_tokens: int) -> int:
+        """Project ``current``'s forward creep over a request's context span.
+
+        The plan's stated assumption: ``min(0.0053 GiB per 1k tokens,
+        3.6 GiB)`` measured on 2026-12-11 at balanced / 4096-wide /
+        solitary (1.81 GiB over 688k, doubled for the assumption's age).
+        It is not a model. The window's own rows replace it.
+        """
+        delta = max(int(context_tokens) - int(start_tokens), 0)
+        incremental = int(delta / 1000.0 * self._PREFILL_CREEP_GIB_PER_KTOKEN * 1024**3)
+        return min(max(incremental, 0), self._PREFILL_CREEP_CAP_BYTES)
+
+    def _ladder_candidate_widths(self, step: int) -> tuple[int, ...]:
+        """Ladder widths capped at today's step, so the ladder never widens."""
+        widths: list[int] = []
+        for width in self._PREFILL_WIDTH_LADDER:
+            candidate = min(int(width), int(step))
+            if candidate > 0 and candidate not in widths:
+                widths.append(candidate)
+        return tuple(widths)
+
+    def _ladder_step_transient(
+        self, n_tokens: int, cache_tokens: int, prompt_cache: Any = None
+    ) -> int:
+        """Price one ladder chunk with the admission transient bound.
+
+        ``_admission_transient_bound`` is a floor-bound on
+        ``_predicted_chunk_transient`` — the function the per-chunk sizer
+        (``_adaptive_chunk_size``) gates on. Pricing the plan with the
+        bound therefore can never undercut the gate that drops the helper,
+        and it is the same function admission already charges and the
+        abort-cap guard uses. A narrower chunk's bound is smaller, so the
+        ladder still gains by narrowing.
+        """
+        gathered = self._qwen4_text_gathered_pricing(
+            query_tokens=int(n_tokens),
+            cache_tokens=int(cache_tokens),
+            prompt_cache=prompt_cache,
+        )
+        return max(
+            0,
+            int(
+                self._admission_transient_bound(
+                    int(n_tokens), int(cache_tokens), gathered_core=gathered
+                )
+            ),
+        )
+
+    def plan_prefill(
+        self,
+        request: "Request",
+        target: int,
+        current_proj: Callable[[int], int],
+        *,
+        start_tokens: int,
+        total_tokens: int,
+        kv_exact: int,
+        prompt_cache: list[Any] | None = None,
+    ) -> "_PrefillWidthPlan":
+        """Plan a helper's chunk widths once and price the plan.
+
+        At each grid position the widest ladder width
+        (``_PREFILL_WIDTH_LADDER``) whose predicted peak fits
+        ``target - _PREFILL_LADDER_MARGIN_BYTES`` wins, where the peak is
+        ``current_proj(context) + kv_exact + transient(width, context)``.
+        The first chunks before the steady state keep today's (narrowed)
+        step, so the gather-ahead ramp and its throughput shape are
+        unchanged; the ladder only ever narrows the steady-state width.
+
+        ``price`` is ``current_proj(end) + kv_exact + max_i transient(w_i)``
+        — the frame the plan compares against admission's line. Boundary and
+        stop clamps at submit only narrow a planned chunk at the same or an
+        earlier context, so the price stays an upper bound on what the
+        schedule actually costs.
+        """
+        widths = self._ladder_candidate_widths(
+            self._base_prefill_step_size(start_tokens, total_tokens)
+        )
+        if not widths:
+            return _PrefillWidthPlan(
+                grid=(),
+                price=int(current_proj(start_tokens + total_tokens))
+                + max(int(kv_exact), 0),
+                start_tokens=int(start_tokens),
+                total_tokens=int(total_tokens),
+                kv_exact=max(int(kv_exact), 0),
+                current_submit=int(current_proj(start_tokens)),
+                target=int(target),
+            )
+        fit_limit = int(target) - self._PREFILL_LADDER_MARGIN_BYTES
+        grid: list[int] = []
+        processed = 0
+        remaining = max(int(total_tokens), 0)
+        max_transient = 0
+        while remaining > 0:
+            cache_tokens = int(start_tokens) + processed
+            today = Scheduler._chunk_step_tokens(self, processed, remaining, len(grid))
+            ramp = (
+                not self.config.moe_offload_active
+                and len(grid) < _HELPER_FIRST_CHUNK_HALVINGS
+            )
+            if ramp:
+                # The gather-ahead ramp: today's narrowed step, unchanged.
+                n = min(today, remaining)
+                max_transient = max(
+                    max_transient,
+                    self._ladder_step_transient(n, cache_tokens, prompt_cache),
+                )
+            else:
+                n = min(widths[-1], remaining)
+                for width in widths:
+                    candidate = min(width, remaining)
+                    transient = self._ladder_step_transient(
+                        candidate, cache_tokens, prompt_cache
+                    )
+                    if (
+                        current_proj(cache_tokens) + max(int(kv_exact), 0) + transient
+                        <= fit_limit
+                    ):
+                        n = candidate
+                        max_transient = max(max_transient, transient)
+                        break
+                else:
+                    # Even the narrowest width does not fit: take it and let
+                    # the gate (and today's drop) make the call.
+                    transient = self._ladder_step_transient(
+                        n, cache_tokens, prompt_cache
+                    )
+                    max_transient = max(max_transient, transient)
+            n = max(1, n)
+            grid.append(n)
+            processed += n
+            remaining -= n
+        price = (
+            int(current_proj(int(start_tokens) + processed))
+            + max(int(kv_exact), 0)
+            + max_transient
+        )
+        return _PrefillWidthPlan(
+            grid=tuple(grid),
+            price=price,
+            start_tokens=int(start_tokens),
+            total_tokens=int(total_tokens),
+            kv_exact=max(int(kv_exact), 0),
+            current_submit=int(current_proj(int(start_tokens))),
+            target=int(target),
+        )
+
+    def _plan_prefill_at_submit(self, state: _PrefillState) -> "_PrefillWidthPlan":
+        """Plan the ladder grid when admission carried none (or it no longer fits).
+
+        A resumed prefill and a request whose cached prefix changed between
+        admission and submit land here. The projection starts from the live
+        usage on the executor thread, which is the same read the guard uses.
+        """
+        total = int(state.tokens_remaining.shape[1])
+        start = int(state.base_size)
+        current_submit = int(self._current_usage_bytes())
+        step = self._base_prefill_step_size(start, total)
+        kv_exact = 0
+        monitor = getattr(self, "memory_monitor", None)
+        if monitor is not None and total > 0:
+            try:
+                kv_exact = max(
+                    0,
+                    int(
+                        monitor.estimate_resident_kv_bytes(
+                            total, chunk_tokens=max(1, min(step or total, total))
+                        )
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - price is a diagnostic bound
+                kv_exact = 0
+        target = int(Scheduler._prefill_peak_target(self))
+
+        def current_proj(context_tokens: int) -> int:
+            return current_submit + self._ladder_creep_bytes(context_tokens, start)
+
+        return self.plan_prefill(
+            state.request,
+            target,
+            current_proj,
+            start_tokens=start,
+            total_tokens=total,
+            kv_exact=kv_exact,
+            prompt_cache=state.cache if state.base_size > 0 else None,
+        )
+
+    def _ladder_helper_chunk_grid(self, state: _PrefillState) -> list[int]:
+        """The planned ladder grid with the boundary and stop clamps applied.
+
+        The admission plan is honoured when it covers exactly this span;
+        otherwise the grid is planned here from the live usage.
+        """
+        remaining = int(state.tokens_remaining.shape[1])
+        plan = getattr(state.request, "_prefill_width_plan", None)
+        if (
+            plan is None
+            or int(getattr(plan, "start_tokens", -1)) != int(state.base_size)
+            or int(getattr(plan, "total_tokens", -1)) != remaining
+        ):
+            plan = Scheduler._plan_prefill_at_submit(self, state)
+            plan.source = "submit"
+            state.request._prefill_width_plan = plan
+        widths = plan.grid or (self._chunk_step_tokens(0, remaining, 0),)
+        grid: list[int] = []
+        processed = 0
+        position = 0
+        while remaining > 0:
+            n = int(widths[position]) if position < len(widths) else int(widths[-1])
+            position += 1
+            n = max(1, min(n, remaining))
+            cache_tokens = state.base_size + processed
+            if state.boundary_enabled and state.block_size > 0:
+                n = clamp_prefill_chunk_to_boundary(
+                    n, cache_tokens=cache_tokens, block_size=state.block_size
+                )
+            for stop_at in (state.system_at, state.tail_at):
+                if stop_at is not None and cache_tokens < stop_at:
+                    n = min(n, stop_at - cache_tokens)
+            n = max(1, n)
+            grid.append(n)
+            processed += n
+            remaining -= n
+        Scheduler._log_prefill_schedule(self, state.request, plan)
+        return grid
+
+    def _log_prefill_schedule(
+        self, request: "Request", plan: "_PrefillWidthPlan"
+    ) -> None:
+        """Log a request's planned width ladder once, at submit."""
+        try:
+            prompt_tokens = int(getattr(request, "num_prompt_tokens", 0) or 0)
+            if prompt_tokens <= Scheduler._LONG_PREFILL_LOG_TOKENS:
+                return
+            runs: list[tuple[int, int]] = []
+            for width in plan.grid:
+                if runs and runs[-1][0] == int(width):
+                    runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+                else:
+                    runs.append((int(width), 1))
+            schedule = ",".join(f"{width}x{count}" for width, count in runs)
+            gib = float(1024**3)
+            logger.info(
+                "long_prefill[plan] req=%s source=%s prompt_tokens=%d "
+                "start_tokens=%d planned_tokens=%d chunk_count=%d grid=%s "
+                "price_gib=%.2f target_gib=%.2f margin_gib=%.2f "
+                "current_submit_gib=%.2f kv_exact_gib=%.2f creep_cap_gib=%.2f",
+                getattr(request, "request_id", "?"),
+                plan.source,
+                prompt_tokens,
+                int(plan.start_tokens),
+                int(plan.total_tokens),
+                len(plan.grid),
+                schedule,
+                plan.price / gib,
+                int(plan.target) / gib,
+                self._PREFILL_LADDER_MARGIN_BYTES / gib,
+                int(plan.current_submit) / gib,
+                int(plan.kv_exact) / gib,
+                self._PREFILL_CREEP_CAP_BYTES / gib,
+            )
+        except Exception:  # noqa: BLE001 - diagnostics must never fail a prefill
+            logger.debug("prefill schedule log failed", exc_info=True)
+
+    def _plan_prefill_for_admission(
+        self,
+        request: "Request",
+        *,
+        prompt_tokens: int,
+        cached_tokens: int,
+        current: int,
+        kv_exact: int,
+    ) -> "_PrefillWidthPlan | None":
+        """Price the ladder schedule the submit path will carry.
+
+        Mirrors ``_admission_estimate``'s span: the prefill covers
+        ``prompt - cached - 1`` tokens (the final token is inserted after
+        prefill). The plan uses the same live target the gate uses, so
+        admission and the gate compare the same number.
+        """
+        new_tokens = max(int(prompt_tokens) - max(int(cached_tokens), 0), 0)
+        prefill_tokens = max(new_tokens - 1, 0)
+        if prefill_tokens <= 0:
+            return None
+        start = max(int(cached_tokens), 0)
+        target = int(Scheduler._prefill_peak_target(self))
+        current_submit = int(current)
+
+        def current_proj(context_tokens: int) -> int:
+            return current_submit + self._ladder_creep_bytes(context_tokens, start)
+
+        return Scheduler.plan_prefill(
+            self,
+            request,
+            target,
+            current_proj,
+            start_tokens=start,
+            total_tokens=prefill_tokens,
+            kv_exact=int(kv_exact),
+            prompt_cache=getattr(request, "prompt_cache", None),
+        )
+
     def _helper_chunk_grid(self, state: _PrefillState) -> list[int]:
+        if self._prefill_width_ladder:
+            return Scheduler._ladder_helper_chunk_grid(self, state)
         grid, processed = [], 0
         remaining = int(state.tokens_remaining.shape[1])
         while remaining > 0:
@@ -8257,15 +8704,34 @@ class Scheduler:
             started=started,
         )
 
-    def _log_prefill_chunk_breakdowns(
+    def _log_prefill_chunk_breakdowns(self, plans: list["_PrefillChunkPlan"]) -> None:
+        """Decide and emit rows without a forward, so peaks are zero.
+
+        The runner uses ``_prepare_prefill_chunk_breakdowns`` and
+        ``_emit_prefill_chunk_breakdowns`` around its forward to attach the
+        measured peak; this wrapper keeps the pre-peak call shape for
+        callers and tests that only exercise the row gate.
+        """
+        Scheduler._emit_prefill_chunk_breakdowns(
+            self, Scheduler._prepare_prefill_chunk_breakdowns(self, plans)
+        )
+
+    def _prepare_prefill_chunk_breakdowns(
         self, plans: list["_PrefillChunkPlan"]
-    ) -> None:
-        """Emit one long-prefill breakdown per executed chunk.
+    ) -> list["_PrefillChunkRow"]:
+        """Decide which executed chunks earn a row and snapshot usage first.
 
         Called at the run site rather than the plan site so a packed plan
         that was dropped and re-planned never logs a chunk that did not run,
         and each executed chunk logs its final width exactly once.
+
+        The gate runs here, before the forward, so the request's 32k grid
+        and decision class advance exactly as they did when the row was
+        emitted inline. The usage snapshot is taken here too: the row is
+        emitted after the forward so it can carry the measured peak, but its
+        Stage A fields must stay the pre-chunk values the series is read on.
         """
+        rows: list[_PrefillChunkRow] = []
         for plan in plans:
             state = plan.state
             context_tokens = state.base_size + state.tokens_processed + plan.tokens
@@ -8282,15 +8748,35 @@ class Scheduler:
                 final_chunk=state.tokens_remaining.shape[1] == plan.tokens,
             ):
                 continue
+            rows.append(
+                _PrefillChunkRow(
+                    request=state.request,
+                    kv_len=state.base_size + state.tokens_processed,
+                    chunk_tokens=int(plan.tokens),
+                    kv_context_tokens=int(context_tokens),
+                    gathered_core=bool(plan.gathered_core),
+                    loop_label="helper" if plan.helper else "chunked_step",
+                    usage_snapshot=Scheduler._prefill_usage_snapshot(self),
+                )
+            )
+        return rows
+
+    def _emit_prefill_chunk_breakdowns(self, rows: list["_PrefillChunkRow"]) -> None:
+        """Emit the prepared rows with the peak measured over their forward."""
+        for row in rows:
             Scheduler._log_long_prefill_breakdown(
                 self,
                 phase="chunk",
-                request=state.request,
-                kv_len=state.base_size + state.tokens_processed,
-                chunk_tokens=int(plan.tokens),
-                kv_context_tokens=context_tokens,
-                gathered_core=plan.gathered_core,
-                loop_label="helper" if plan.helper else "chunked_step",
+                request=row.request,
+                kv_len=row.kv_len,
+                chunk_tokens=row.chunk_tokens,
+                kv_context_tokens=row.kv_context_tokens,
+                gathered_core=row.gathered_core,
+                loop_label=row.loop_label,
+                usage_snapshot=row.usage_snapshot,
+                actual_peak=row.actual_peak,
+                phys_peak=row.phys_peak,
+                phys_peak_is_new=row.phys_peak_is_new,
             )
 
     def _run_prefill_chunks(self, plans: list[_PrefillChunkPlan]) -> list[bool]:
@@ -8309,7 +8795,15 @@ class Scheduler:
             plan.state.base_size + plan.state.tokens_processed for plan in plans
         )
         total_tokens = sum(plan.tokens for plan in plans)
-        Scheduler._log_prefill_chunk_breakdowns(self, plans)
+        chunk_rows = Scheduler._prepare_prefill_chunk_breakdowns(self, plans)
+        phys_peak_before = 0
+        if chunk_rows:
+            # One measurement per emitted row, not per chunk: reset right
+            # before the forward and read the max right after it. This is a
+            # process-global counter (the admin benchmark resets/reads it
+            # too); rows only exist for long prefills, where ~29 resets per
+            # 905k request replace the thousands a per-chunk reset would do.
+            phys_peak_before = int(get_lifetime_max_phys_footprint())
         for plan in plans:
             if getattr(plan.state.request, "benchmark_trace", False):
                 plan.state.request.benchmark_prefill_chunks.append(int(plan.tokens))
@@ -8324,11 +8818,22 @@ class Scheduler:
         # chunk eval graph, #2197/#2183).
         _trace_model_start = time.perf_counter()
         with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
+            if chunk_rows:
+                mx.reset_peak_memory()
             if len(plans) == 1:
                 Scheduler._forward_prefill_chunk(self, head)
             else:
                 Scheduler._forward_packed_prefill(self, plans)
         _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
+        if chunk_rows:
+            actual_peak = max(0, int(mx.get_peak_memory()))
+            phys_peak = max(0, int(get_lifetime_max_phys_footprint()))
+            phys_peak_is_new = phys_peak > phys_peak_before
+            for row in chunk_rows:
+                row.actual_peak = actual_peak
+                row.phys_peak = phys_peak
+                row.phys_peak_is_new = phys_peak_is_new
+            Scheduler._emit_prefill_chunk_breakdowns(self, chunk_rows)
         _post_active, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
         _throttle_pre = _pre_active + _pre_cpu
         _throttle_post = _post_total + max(_pre_cpu, _post_cpu)
@@ -14262,6 +14767,27 @@ class Scheduler:
 
         hard_limit = self._admission_limit_bytes()
         peak = est.kv_exact + est.transient
+
+        if self._prefill_width_ladder:
+            plan = Scheduler._plan_prefill_for_admission(
+                self,
+                request,
+                prompt_tokens=prompt_tokens,
+                cached_tokens=cached_tokens,
+                current=current,
+                kv_exact=int(est.kv_exact),
+            )
+            if plan is not None:
+                request._prefill_width_plan = plan
+                # The plan prices the widths the request will actually run;
+                # the floor-chunk estimate prices a chunk it will not. A plan
+                # that does not fit the admission line is worth no more than
+                # the existing estimate, so keep the larger.
+                if int(plan.price) > int(est.estimated):
+                    est.estimated = int(plan.price)
+                    # The pause/eviction path must ask for the headroom the
+                    # planned widths need, not the floor chunk's.
+                    peak = max(peak, int(plan.price) - int(current))
 
         Scheduler._log_long_prefill_breakdown(
             self,
