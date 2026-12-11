@@ -2795,6 +2795,12 @@ class Scheduler:
         self._memory_dynamic_ceiling_bytes: int = 0
         self._memory_metal_cap_bytes: int = 0
         self._memory_hot_cache_reserved_bytes: int = 0
+        # Pre-reservation ceiling (min of static/dynamic/metal_cap) and the
+        # dynamic ceiling's terms, propagated for the long-prefill breakdown
+        # only. None until the enforcer's first tick, and always None for the
+        # custom tier (which pins the ceiling instead of computing terms).
+        self._memory_ceiling_bytes: int = 0
+        self._memory_dynamic_ceiling_terms: dict[str, int] | None = None
         # Tier name propagated alongside the breakdown. For ``custom`` the
         # "dynamic" ceiling is the user-pinned ``custom_ceiling_bytes``
         # rather than computed reclaimable memory, so the advice ladder
@@ -4943,6 +4949,8 @@ class Scheduler:
 
             cache_tokens = base_size + processed_tokens
             gathered_core = _chunk_route(n_to_process, cache_tokens)
+            # The requested width before the throttle, for the decision class.
+            requested_tokens = n_to_process
             try:
                 if not atomic_prefix:
                     span = n_to_process
@@ -4973,6 +4981,25 @@ class Scheduler:
                     request_id=request.request_id,
                     **({"minimum_tokens": atomic_prefix} if atomic_prefix else {}),
                 )
+                if Scheduler._should_log_long_prefill(
+                    self,
+                    request,
+                    kv_context_tokens=cache_tokens + int(n_to_process),
+                    decision=Scheduler._long_prefill_decision_class(
+                        helper=False, throttled=int(n_to_process) < requested_tokens
+                    ),
+                    final_chunk=int(n_to_process) >= remaining,
+                ):
+                    Scheduler._log_long_prefill_breakdown(
+                        self,
+                        phase="chunk",
+                        request=request,
+                        kv_len=cache_tokens,
+                        chunk_tokens=int(n_to_process),
+                        kv_context_tokens=cache_tokens + int(n_to_process),
+                        gathered_core=gathered_core,
+                        loop_label="external",
+                    )
             except _PrefillEvictionNeeded:
                 # Keep token progress aligned with the advanced KV on retry.
                 # Cold requests must also retain their locally created cache.
@@ -5310,6 +5337,18 @@ class Scheduler:
     # scales with query_len * kv_len, so per-token cost grows with context
     # length; this covers one chunk's worth of growth + measurement noise.
     _PREFILL_TRANSIENT_SAFETY: float = 1.3
+
+    # Long-context Stage A instrumentation: prompts above this length log one
+    # non-overlapping memory breakdown at admission and at chunk boundaries on
+    # a context grid, plus edge-triggered guard events. Logging only — no
+    # decision reads this. 32k is the band where the memory guard starts
+    # pausing real production traffic.
+    _LONG_PREFILL_LOG_TOKENS: int = 32 * 1024
+    # Chunk rows are emitted once per this much context growth, so a 905k
+    # request reads as ~29 rows instead of one per chunk (thousands at the
+    # 256-token floor).
+    _LONG_PREFILL_GRID_TOKENS: int = 32 * 1024
+
     _MEMORY_ADMISSION_STALL_TIMEOUT_S: float = 60.0
     _STORE_CACHE_ADMISSION_STALL_TIMEOUT_S: float = 60.0
 
@@ -6338,6 +6377,312 @@ class Scheduler:
             - hot_cache_bytes
         )
         return max(active, phys, 0)
+
+    def _prefill_usage_snapshot(self) -> tuple[dict[str, int], str]:
+        """Read the guard's raw usage terms and the max() branch that won.
+
+        Mirrors ``_current_usage_bytes`` one term at a time, so the long-
+        prefill breakdown can report the branch (``active`` vs ``footprint``)
+        that ``max()`` picked. Only call from the MLX executor thread, where
+        the scheduler already reads these counters; the event loop must keep
+        using the cached sample.
+        """
+        active = max(0, int(mx.get_active_memory()))
+        pool = max(0, int(mx.get_cache_memory()))
+        phys = int(get_phys_footprint())
+        unreleased = max(0, int(unreleased_graphics_bytes(active + pool)))
+        hot_cache_cpu_bytes = getattr(self, "_hot_cache_cpu_bytes", None)
+        if callable(hot_cache_cpu_bytes):
+            hot = max(0, int(hot_cache_cpu_bytes()))
+        else:
+            hot = max(0, int(Scheduler._hot_cache_cpu_bytes(self)))
+        footprint_charge = phys - unreleased - hot
+        if active > footprint_charge:
+            branch = "active"
+        elif footprint_charge > active:
+            branch = "footprint"
+        else:
+            branch = "tie"
+        return (
+            {
+                "active": active,
+                "pool": pool,
+                "phys": phys,
+                "unreleased": unreleased,
+                "hot_cache": hot,
+                "footprint_charge": max(footprint_charge, 0),
+                "current": max(active, footprint_charge, 0),
+            },
+            branch,
+        )
+
+    @staticmethod
+    def _prefill_partition(
+        *,
+        current: int,
+        weights: int,
+        request_kv: int,
+        pool: int,
+        predicted_transient: int,
+        reserved: int,
+        footprint_branch: bool,
+    ) -> dict[str, int]:
+        """Split one long prefill's peak into non-overlapping buckets.
+
+        The frame is ``peak = current + predicted_transient + reserved`` —
+        the chunk guard's own number (used usage plus the chunk's predicted
+        transient) with the scheduler limit's hot-cache reservation added
+        back, because the reservation is a deduction from the ceiling, not
+        from ``current``.
+
+        ``mx_active``, ``phys_footprint``, the resident KV and the pool
+        overlap, so the buckets are derived rather than summed raw:
+
+        - ``weights``: the load-time baseline active memory (model weights
+          and what was live at load), capped at ``current``.
+        - ``request_kv``: the request's resident KV, an estimate from
+          ``MemoryMonitor.estimate_resident_kv_bytes`` (context through this
+          chunk), capped at the unclaimed part of ``current``. This is the
+          bucket that separates KV growth from pool growth.
+        - ``reusable_pool``: MLX's pooled buffers, but only when the
+          ``footprint`` branch of ``max(active, footprint)`` won. On the
+          active branch the pool is not part of ``current`` and clearing it
+          moves ``current`` by zero.
+        - ``other_transients``: the chunk's predicted transient bound (the
+          frame's addition).
+        - ``reservation_deduction``: the enforcer's hot-cache reservation,
+          the term ``sched_limit = ceiling - reserved`` deducts.
+        - ``unaccounted``: the resident bytes of ``current`` not attributed
+          to weights, this request's KV or the charged pool — other
+          requests' KV, decode/scratch state, and estimator error.
+          Non-negative by construction; Stage A's acceptance bounds it at
+          1 GiB. It does not carry the request's not-yet-allocated KV: that
+          prediction is a raw field (``kv_exact``), not part of the frame.
+
+        The six buckets sum to ``peak`` exactly, which is the property a
+        naive "share of named terms" check cannot offer.
+        """
+        current = max(int(current), 0)
+        weights = max(0, min(int(weights), current))
+        kv = max(0, min(int(request_kv), current - weights))
+        pool_charged = 0
+        if footprint_branch:
+            pool_charged = max(0, min(int(pool), current - weights - kv))
+        return {
+            "weights": weights,
+            "request_kv": kv,
+            "reusable_pool": pool_charged,
+            "other_transients": max(int(predicted_transient), 0),
+            "reservation_deduction": max(int(reserved), 0),
+            "unaccounted": current - weights - kv - pool_charged,
+        }
+
+    @staticmethod
+    def _long_prefill_decision_class(*, helper: bool, throttled: bool) -> int:
+        """The guard's decision class for one chunk, as a small int.
+
+        ``0`` helper ran the chunk, ``1`` local at the requested width,
+        ``2`` local after the throttle shrank it. A shrink is a state, not
+        an event: this class only forces a row when it *changes*, so a
+        pressure episode costs one row entering it, not one per chunk.
+        """
+        if helper:
+            return 0
+        return 2 if throttled else 1
+
+    def _should_log_long_prefill(
+        self,
+        request: "Request",
+        *,
+        kv_context_tokens: int,
+        decision: int,
+        final_chunk: bool,
+    ) -> bool:
+        """Whether this chunk boundary earns a full breakdown row.
+
+        Rows ride a 32k context grid (``_LONG_PREFILL_GRID_TOKENS``) and are
+        forced edge-triggered at the first row, the final chunk, and any
+        change of the guard's decision class. Two ints live on the request
+        (``_long_prefill_grid``, ``_long_prefill_decision``); the decision
+        is updated every chunk so a transition is not missed while the grid
+        stands still, and the grid only on emission.
+        """
+        if (
+            int(getattr(request, "num_prompt_tokens", 0) or 0)
+            <= Scheduler._LONG_PREFILL_LOG_TOKENS
+        ):
+            return False
+        bucket = max(int(kv_context_tokens), 0) // Scheduler._LONG_PREFILL_GRID_TOKENS
+        last_bucket = getattr(request, "_long_prefill_grid", None)
+        last_decision = getattr(request, "_long_prefill_decision", None)
+        request._long_prefill_decision = int(decision)
+        forced = (
+            last_bucket is None
+            or last_decision is None
+            or int(decision) != last_decision
+            or final_chunk
+        )
+        if not (forced or bucket > last_bucket):
+            return False
+        request._long_prefill_grid = bucket
+        return True
+
+    def _log_long_prefill_breakdown(
+        self,
+        *,
+        phase: str,
+        request: "Request",
+        kv_len: int,
+        chunk_tokens: int = 0,
+        predicted_transient: int | None = None,
+        gathered_core: bool = False,
+        loop_label: str = "",
+        kv_context_tokens: int | None = None,
+        kv_exact: int | None = None,
+    ) -> None:
+        """Emit one Stage A memory breakdown for a long prefill.
+
+        Called once per admission (``phase="admission"``) and once per
+        emitted chunk boundary (``phase="chunk"``) for prompts above
+        ``_LONG_PREFILL_LOG_TOKENS``; probes and short prompts never call it,
+        and chunk callers gate first on ``_should_log_long_prefill``. The
+        admission call stashes ``kv_exact`` on the request and resets the
+        boundary throttle, so every chunk line reports the same admission
+        prediction without re-pricing it.
+
+        The partition's ``request_kv`` is a live estimate for the request's
+        resident KV through this chunk (``kv_context_tokens``). It calls
+        ``MemoryMonitor.estimate_resident_kv_bytes`` per line even though the
+        estimator's docstring reserves it for admission: the fixed-state term
+        is only a problem when the result is *charged* each chunk, and this
+        value is never added to a budget. Missing it leaves KV growth and pool
+        growth indistinguishable inside ``unaccounted``.
+
+        All values in the line come from one usage snapshot, so ``current``
+        and its ``active``/``pool``/``phys`` components cannot disagree by a
+        few microseconds. Every MX read happens on the executor thread where
+        the scheduler already samples them.
+
+        Logging only: any failure is swallowed at debug level, because a
+        broken diagnostic must never fail a prefill.
+        """
+        try:
+            prompt_tokens = int(getattr(request, "num_prompt_tokens", 0) or 0)
+            if prompt_tokens <= Scheduler._LONG_PREFILL_LOG_TOKENS:
+                return
+            if predicted_transient is None:
+                predicted_transient = int(
+                    self._admission_transient_bound(
+                        max(int(chunk_tokens), 0),
+                        max(int(kv_len), 0),
+                        gathered_core=gathered_core,
+                    )
+                )
+            snapshot, branch = Scheduler._prefill_usage_snapshot(self)
+            current = snapshot["current"]
+            if kv_exact is None:
+                kv_exact = int(getattr(request, "_long_prefill_kv_exact", 0) or 0)
+            kv_exact = max(0, int(kv_exact))
+            if phase == "admission":
+                request._long_prefill_kv_exact = kv_exact
+                # The next chunk starts the grid and the decision state.
+                request._long_prefill_grid = None
+                request._long_prefill_decision = None
+            if kv_context_tokens is None:
+                kv_context_tokens = int(kv_len) + max(int(chunk_tokens), 0)
+            reserved = max(
+                0, int(getattr(self, "_memory_hot_cache_reserved_bytes", 0) or 0)
+            )
+            baseline = 0
+            request_kv_est = 0
+            monitor = getattr(self, "memory_monitor", None)
+            if monitor is not None:
+                baseline = max(0, int(getattr(monitor, "_baseline_memory", 0) or 0))
+                if int(kv_context_tokens) > 0:
+                    try:
+                        request_kv_est = max(
+                            0,
+                            int(
+                                monitor.estimate_resident_kv_bytes(
+                                    int(kv_context_tokens),
+                                    chunk_tokens=max(int(chunk_tokens), 1),
+                                )
+                            ),
+                        )
+                    except Exception:  # noqa: BLE001 - estimate is diagnostic only
+                        request_kv_est = 0
+            partition = Scheduler._prefill_partition(
+                current=current,
+                weights=min(baseline, snapshot["active"]),
+                request_kv=request_kv_est,
+                pool=snapshot["pool"],
+                predicted_transient=int(predicted_transient),
+                reserved=reserved,
+                footprint_branch=branch == "footprint",
+            )
+            peak = current + int(predicted_transient) + reserved
+            ceiling = max(0, int(getattr(self, "_memory_ceiling_bytes", 0) or 0))
+            sched_limit = max(0, int(getattr(self, "_memory_hard_limit_bytes", 0) or 0))
+            chunk_target = max(0, int(Scheduler._prefill_peak_target(self)))
+            abort_cap = max(0, int(Scheduler._prefill_abort_cap(self)))
+            gib = float(1024**3)
+            terms = getattr(self, "_memory_dynamic_ceiling_terms", None)
+            if terms:
+                dynamic_terms = (
+                    f"omlx={int(terms.get('omlx', 0)) / gib:.2f},"
+                    f"free={int(terms.get('free', 0)) / gib:.2f},"
+                    f"inactive={int(terms.get('inactive', 0)) / gib:.2f},"
+                    f"other_apps={int(terms.get('other_apps', 0)) / gib:.2f},"
+                    f"reserve={int(terms.get('reserve', 0)) / gib:.2f},"
+                    f"released={int(terms.get('released', 0)) / gib:.2f}"
+                )
+            else:
+                dynamic_terms = "none"
+            logger.info(
+                "long_prefill[%s] req=%s loop=%s prompt_tokens=%d "
+                "chunk_tokens=%d kv_len=%d kv_context_tokens=%d peak_gib=%.2f "
+                "current_gib=%.2f branch=%s partition={weights=%.2f "
+                "request_kv=%.2f reusable_pool=%.2f other_transients=%.2f "
+                "reservation_deduction=%.2f unaccounted=%.2f} "
+                "request_kv_est_gib=%.2f kv_exact_gib=%.2f "
+                "predicted_transient_gib=%.2f chunk_target_gib=%.2f "
+                "ceiling_gib=%.2f sched_limit_gib=%.2f abort_cap_gib=%.2f "
+                "reserved_gib=%.2f hot_cache_gib=%.2f active_gib=%.2f "
+                "pool_gib=%.2f phys_gib=%.2f unreleased_graphics_gib=%.2f "
+                "dynamic_terms=%s",
+                phase,
+                getattr(request, "request_id", "?"),
+                loop_label,
+                prompt_tokens,
+                int(chunk_tokens),
+                int(kv_len),
+                int(kv_context_tokens),
+                peak / gib,
+                current / gib,
+                branch,
+                partition["weights"] / gib,
+                partition["request_kv"] / gib,
+                partition["reusable_pool"] / gib,
+                partition["other_transients"] / gib,
+                partition["reservation_deduction"] / gib,
+                partition["unaccounted"] / gib,
+                request_kv_est / gib,
+                kv_exact / gib,
+                int(predicted_transient) / gib,
+                chunk_target / gib,
+                ceiling / gib,
+                sched_limit / gib,
+                abort_cap / gib,
+                reserved / gib,
+                snapshot["hot_cache"] / gib,
+                snapshot["active"] / gib,
+                snapshot["pool"] / gib,
+                snapshot["phys"] / gib,
+                snapshot["unreleased"] / gib,
+                dynamic_terms,
+            )
+        except Exception:  # noqa: BLE001 - diagnostics must never fail a prefill
+            logger.debug("long-prefill breakdown failed", exc_info=True)
 
     def get_active_hot_cache_block_hashes(self) -> set[bytes]:
         """Return hot-cache block hashes owned by admitted or queued requests."""
@@ -7912,6 +8257,42 @@ class Scheduler:
             started=started,
         )
 
+    def _log_prefill_chunk_breakdowns(
+        self, plans: list["_PrefillChunkPlan"]
+    ) -> None:
+        """Emit one long-prefill breakdown per executed chunk.
+
+        Called at the run site rather than the plan site so a packed plan
+        that was dropped and re-planned never logs a chunk that did not run,
+        and each executed chunk logs its final width exactly once.
+        """
+        for plan in plans:
+            state = plan.state
+            context_tokens = state.base_size + state.tokens_processed + plan.tokens
+            decision = Scheduler._long_prefill_decision_class(
+                helper=plan.helper, throttled=plan.throttled
+            )
+            if not Scheduler._should_log_long_prefill(
+                self,
+                state.request,
+                kv_context_tokens=context_tokens,
+                decision=decision,
+                # The forward has not run yet, so this chunk is final when it
+                # consumes everything still remaining.
+                final_chunk=state.tokens_remaining.shape[1] == plan.tokens,
+            ):
+                continue
+            Scheduler._log_long_prefill_breakdown(
+                self,
+                phase="chunk",
+                request=state.request,
+                kv_len=state.base_size + state.tokens_processed,
+                chunk_tokens=int(plan.tokens),
+                kv_context_tokens=context_tokens,
+                gathered_core=plan.gathered_core,
+                loop_label="helper" if plan.helper else "chunked_step",
+            )
+
     def _run_prefill_chunks(self, plans: list[_PrefillChunkPlan]) -> list[bool]:
         """Run one forward over planned chunks and finish every row.
 
@@ -7928,6 +8309,7 @@ class Scheduler:
             plan.state.base_size + plan.state.tokens_processed for plan in plans
         )
         total_tokens = sum(plan.tokens for plan in plans)
+        Scheduler._log_prefill_chunk_breakdowns(self, plans)
         for plan in plans:
             if getattr(plan.state.request, "benchmark_trace", False):
                 plan.state.request.benchmark_prefill_chunks.append(int(plan.tokens))
@@ -13880,6 +14262,18 @@ class Scheduler:
 
         hard_limit = self._admission_limit_bytes()
         peak = est.kv_exact + est.transient
+
+        Scheduler._log_long_prefill_breakdown(
+            self,
+            phase="admission",
+            request=request,
+            kv_len=int(est.kv_len),
+            chunk_tokens=int(est.floor_chunk),
+            predicted_transient=int(est.transient),
+            kv_context_tokens=int(cached_tokens) + int(est.floor_chunk),
+            loop_label="preflight",
+            kv_exact=int(est.kv_exact),
+        )
 
         if est.estimated > hard_limit:
             # Try LRU eviction first (upstream's predictive-throttle

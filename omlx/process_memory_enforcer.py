@@ -499,6 +499,11 @@ class ProcessMemoryEnforcer:
         self._last_release_sample: tuple[float, int, int] | None = None
         # [expires_at, bytes] of releases vm_stat does not show as free yet.
         self._release_credits: deque[list[float]] = deque()
+        # Last reserve-tier ceiling terms, for the scheduler's long-prefill
+        # breakdown (logging only). Set as a side effect of the one call
+        # ``_get_ceiling_breakdown`` already makes, so the release-credit
+        # ledger is never advanced twice per tick.
+        self._last_dynamic_ceiling_terms: dict[str, int] | None = None
         # [expires_at, bytes] of free-memory rises seen before their release.
         self._early_free_rises: deque[list[float]] = deque()
         # Monotonic time of the last poll-loop re-read of the Metal cap.
@@ -770,6 +775,7 @@ class ProcessMemoryEnforcer:
         # Other apps may already hold the reserve. Stay at 1 byte rather than
         # 0, which callers read as "guard disabled".
         terms["dynamic"] = max(1, terms["omlx"] + reclaimable - reserve)
+        self._last_dynamic_ceiling_terms = terms
         return terms
 
     def _release_credit(self, usage: int, free: int) -> int:
@@ -1470,6 +1476,13 @@ class ProcessMemoryEnforcer:
         """
         breakdown = self._get_ceiling_breakdown()
         ceiling = breakdown["hard_limit"]
+        # The breakdown call above already computed the reserve-tier terms
+        # as a side effect when the guard is enabled and the tier computes
+        # them; reuse that snapshot instead of calling the ledger twice.
+        if self._memory_guard_tier == "custom" or not self._prefill_memory_guard:
+            ceiling_terms = None
+        else:
+            ceiling_terms = getattr(self, "_last_dynamic_ceiling_terms", None)
         metal_cap_raw = (
             self._get_effective_metal_cap_bytes() if self._prefill_memory_guard else 0
         )
@@ -1562,6 +1575,10 @@ class ProcessMemoryEnforcer:
             scheduler._memory_metal_cap_bytes = breakdown["metal_cap"]
             scheduler._memory_metal_cap_raw_bytes = metal_cap_raw
             scheduler._memory_hot_cache_reserved_bytes = hot_cache_reserved
+            # Pre-reservation ceiling and the dynamic terms, for the
+            # long-prefill breakdown's raw fields (logging only).
+            scheduler._memory_ceiling_bytes = ceiling
+            scheduler._memory_dynamic_ceiling_terms = ceiling_terms
             # Tier name disambiguates dynamic = computed reclaimable
             # (safe/balanced/aggressive) from dynamic = user-pinned
             # custom_ceiling_bytes (custom). The advice ladder needs
