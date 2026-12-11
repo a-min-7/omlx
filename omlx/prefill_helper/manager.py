@@ -74,7 +74,8 @@ class _PermanentError(Exception):
 
 
 class _CancelledError(Exception):
-    """The helper choice changed while its files were being prepared."""
+    """A start was interrupted: the choice changed, or the helper was stopped
+    or closed while its files were being prepared."""
 
 
 class _BusyHelper(Exception):
@@ -867,10 +868,14 @@ class PrefillHelperManager:
             except _BusyHelper as error:
                 attempt = max(attempt, 1)
                 if self._status.get("state") != "waiting":
-                    logger.info("Prefill helper deferred: %s", error)
+                    logger.info(
+                        "Prefill helper deferred: another model is using the "
+                        "helper: %s",
+                        error,
+                    )
                 self._set("waiting", node_id=self.node_id, reason=str(error))
             except _CancelledError as error:
-                self._set("stopped", node_id=self.node_id)
+                self._set("stopped", node_id=self.node_id, reason=str(error))
                 logger.info("Prefill helper start cancelled: %s", error)
             except _PermanentError as error:
                 wanted = False
@@ -919,7 +924,7 @@ class PrefillHelperManager:
         self._took_over = False
         busy = self._busy_refusal()
         if busy:
-            raise _BusyHelper(f"another model is using the helper: {busy}")
+            raise _BusyHelper(busy)
         self._set("connecting", node_id=self.node_id)
         prep = _take_prep(self.model_path)
         adopted = None
@@ -947,7 +952,7 @@ class PrefillHelperManager:
             # Before the copy too: it can delete older copies and move GBs.
             busy = self._busy_refusal()
             if busy:
-                raise _BusyHelper(f"another model is using the helper: {busy}")
+                raise _BusyHelper(busy)
             model_dir = _prepare_files(
                 launcher,
                 target,
@@ -959,7 +964,7 @@ class PrefillHelperManager:
             )
             busy = self._busy_refusal()
             if busy:
-                raise _BusyHelper(f"another model is using the helper: {busy}")
+                raise _BusyHelper(busy)
             process, held = _launch_fitting(
                 launcher,
                 target,
@@ -1100,7 +1105,7 @@ class PrefillHelperManager:
                 temporary = self.speeds_path.with_suffix(".tmp")
                 temporary.write_text(json.dumps(data, indent=1))
                 os.replace(temporary, self.speeds_path)
-            except Exception as error:  # a save must never kill the manager
+            except (OSError, ValueError, TypeError) as error:
                 logger.warning("Could not save prefill helper speeds: %s", error)
                 return
         self._saved = speeds
@@ -1109,12 +1114,14 @@ class PrefillHelperManager:
         if self._session is not None:
             session = self._session
             self._session = None
-            self.attach(None)
-            _drop_holder(self.node_id, session)
             try:
-                self._save_speeds(session)
+                self.attach(None)
             finally:
-                session.close()
+                _drop_holder(self.node_id, session)
+                try:
+                    self._save_speeds(session)
+                finally:
+                    session.close()
         if self._process is not None:
             self._process.stop()
             self._process = None
