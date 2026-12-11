@@ -750,6 +750,7 @@ class _PrefillWidthPlan:
     kv_exact: int
     current_submit: int
     target: int
+    target_live: int = 0
     source: str = "submit"
 
 
@@ -2206,6 +2207,15 @@ class SchedulerConfig:
     # path is untouched. Off is today's fixed-step grid.
     # ``OMLX_PREFILL_WIDTH_LADDER=1`` overrides this at scheduler init.
     prefill_width_ladder: bool = False
+    # STATED ASSUMPTION, not a model: measured 2026-12-11 at balanced /
+    # Qwen4 / solitary, the chunk target went 71.52 GiB at submit to 63.95
+    # GiB at the failure as current went 22.88 -> 47.49, a 7.57 GiB sag.
+    # The plan is sized against ``target_now - this`` because the submit
+    # target cannot see the warm host. The window sets 8.0 and re-derives
+    # it from its own rows; 0.0 is today's plan (and 8.0 is 7.57 rounded
+    # up, so it plans 0.43 GiB below the measured warm target).
+    # ``OMLX_PREFILL_WIDTH_LADDER_SAG_GB`` overrides this at init.
+    prefill_width_ladder_sag_gb: float = 0.0
     # When True (default), prefill yields GPU time to running decodes:
     # prompts are force-chunked under contention, chunks are capped while
     # any engine decodes, and each chunk accrues a decode time debt repaid
@@ -2715,6 +2725,20 @@ class Scheduler:
             bool(getattr(self.config, "prefill_width_ladder", False))
             or _env_flag("OMLX_PREFILL_WIDTH_LADDER")
         ) and is_qwen4_exp_model_type(ladder_model_type)
+        # The target forecast the plan is sized against: target_now - sag.
+        ladder_sag_gb = float(
+            getattr(self.config, "prefill_width_ladder_sag_gb", 0.0) or 0.0
+        )
+        env_sag = os.environ.get("OMLX_PREFILL_WIDTH_LADDER_SAG_GB", "").strip()
+        if env_sag:
+            try:
+                ladder_sag_gb = float(env_sag)
+            except ValueError:
+                logger.warning(
+                    "Ignoring OMLX_PREFILL_WIDTH_LADDER_SAG_GB=%r: not a number",
+                    env_sag,
+                )
+        self._prefill_width_ladder_sag_bytes = max(0, int(ladder_sag_gb * 1024**3))
 
         self._align_paged_cache_block_size()
 
@@ -8113,7 +8137,18 @@ class Scheduler:
         stop clamps at submit only narrow a planned chunk at the same or an
         earlier context, so the price stays an upper bound on what the
         schedule actually costs.
+
+        The grid is sized against ``target - prefill_width_ladder_sag_gb``:
+        the submit target cannot see the host warm up, and the measured
+        2026-12-11 balanced run lost 7.57 GiB of target between submit and
+        the failure. ``target_live`` keeps the target the caller passed so
+        the line can show both, and a sag of zero leaves the plan exactly
+        as it was.
         """
+        target_live = int(target)
+        target_plan = max(
+            0, target_live - max(0, int(self._prefill_width_ladder_sag_bytes))
+        )
         widths = self._ladder_candidate_widths(
             self._base_prefill_step_size(start_tokens, total_tokens)
         )
@@ -8126,9 +8161,10 @@ class Scheduler:
                 total_tokens=int(total_tokens),
                 kv_exact=max(int(kv_exact), 0),
                 current_submit=int(current_proj(start_tokens)),
-                target=int(target),
+                target=target_plan,
+                target_live=target_live,
             )
-        fit_limit = int(target) - self._PREFILL_LADDER_MARGIN_BYTES
+        fit_limit = target_plan - self._PREFILL_LADDER_MARGIN_BYTES
         grid: list[int] = []
         processed = 0
         remaining = max(int(total_tokens), 0)
@@ -8184,7 +8220,8 @@ class Scheduler:
             total_tokens=int(total_tokens),
             kv_exact=max(int(kv_exact), 0),
             current_submit=int(current_proj(int(start_tokens))),
-            target=int(target),
+            target=target_plan,
+            target_live=target_live,
         )
 
     def _plan_prefill_at_submit(self, state: _PrefillState) -> "_PrefillWidthPlan":
@@ -8285,7 +8322,8 @@ class Scheduler:
             logger.info(
                 "long_prefill[plan] req=%s source=%s prompt_tokens=%d "
                 "start_tokens=%d planned_tokens=%d chunk_count=%d grid=%s "
-                "price_gib=%.2f target_gib=%.2f margin_gib=%.2f "
+                "price_gib=%.2f target_gib=%.2f target_plan_gib=%.2f "
+                "margin_gib=%.2f "
                 "current_submit_gib=%.2f kv_exact_gib=%.2f creep_cap_gib=%.2f",
                 getattr(request, "request_id", "?"),
                 plan.source,
@@ -8295,6 +8333,7 @@ class Scheduler:
                 len(plan.grid),
                 schedule,
                 plan.price / gib,
+                int(getattr(plan, "target_live", plan.target)) / gib,
                 int(plan.target) / gib,
                 self._PREFILL_LADDER_MARGIN_BYTES / gib,
                 int(plan.current_submit) / gib,

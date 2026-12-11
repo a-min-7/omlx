@@ -492,3 +492,74 @@ def test_a_warm_target_picks_2048_at_980k():
     assert 2048 in warm.grid
     assert warm.price <= warm.target
     assert warm.price < cold.price
+
+
+def _measured_scheduler(*, sag_gb: float) -> Scheduler:
+    """A scheduler whose live target is the measured 71.52 GiB exactly."""
+    scheduler = _scheduler(ladder=True)
+    scheduler._memory_abort_limit_bytes = int(200 * GIB)
+    scheduler._prefill_headroom_safety = 1.0
+    scheduler._memory_hard_limit_bytes = int(71.52 * GIB)
+    scheduler._prefill_width_ladder_sag_bytes = int(sag_gb * GIB)
+    return scheduler
+
+
+def _measured_plan(scheduler: Scheduler):
+    return scheduler._plan_prefill_for_admission(
+        _request(980_221),
+        prompt_tokens=980_221,
+        cached_tokens=0,
+        current=int(22.88 * GIB),
+        kv_exact=int(21.31 * GIB),
+    )
+
+
+def test_sag_zero_is_byte_identical_to_the_plan_without_the_forecast():
+    plan = _measured_plan(_measured_scheduler(sag_gb=0.0))
+    assert plan is not None
+    assert plan.target_live == int(71.52 * GIB)
+    assert plan.target == plan.target_live
+    assert len(plan.grid) == 241
+    assert list(plan.grid[2:-1]) == [4096] * 238
+    assert plan.grid[-1] == 2300
+    assert round(plan.price / GIB, 2) == 69.36
+
+
+def test_the_sag_forecast_sizes_the_plan_below_the_live_target():
+    plan = _measured_plan(_measured_scheduler(sag_gb=8.0))
+    assert plan is not None
+    # 71.52 - 8.0 = 63.52: 8.0 is the measured 7.57 rounded up, so the plan
+    # sits 0.43 GiB below the warm target the run actually saw.
+    assert plan.target_live == int(71.52 * GIB)
+    assert plan.target == int(63.52 * GIB)
+    counts = {width: list(plan.grid).count(width) for width in set(plan.grid)}
+    assert counts == {1024: 1, 2048: 55, 4096: 167, 3072: 59, 1276: 1}
+    assert round(plan.price / GIB, 2) == 62.99
+    assert plan.price <= plan.target
+
+
+def test_the_unrounded_measured_sag_reproduces_the_warm_row():
+    """7.57 GiB, not 8.0, is the sag the measured run actually showed."""
+    plan = _measured_plan(_measured_scheduler(sag_gb=7.57))
+    assert plan is not None
+    assert abs(plan.target - int(63.95 * GIB)) <= 1
+    counts = {width: list(plan.grid).count(width) for width in set(plan.grid)}
+    assert counts == {1024: 1, 2048: 43, 4096: 172, 3072: 60, 2300: 1}
+    assert round(plan.price / GIB, 2) == 63.40
+    assert plan.price <= plan.target
+
+
+def test_the_plan_line_shows_the_live_and_forecast_targets(caplog):
+    scheduler = _measured_scheduler(sag_gb=8.0)
+    scheduler._current_usage_bytes = lambda **_: int(22.88 * GIB)
+    state = _state(_request(40_000), total=40_000)
+    with caplog.at_level(logging.INFO, logger="omlx.scheduler"):
+        scheduler._helper_chunk_grid(state)
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("long_prefill[plan]")
+    ]
+    assert len(lines) == 1
+    assert "target_gib=71.52" in lines[0]
+    assert "target_plan_gib=63.52" in lines[0]
