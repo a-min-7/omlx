@@ -59,6 +59,9 @@ _WATCH_S = 2.0
 _NOTE_LOCAL_S = 60.0
 # A helper with open jobs that sends nothing for this long is gone.
 _STALL_S = 60.0
+# A second model waits this long for a busy holder, then takes the Mac anyway:
+# starving its helper forever is worse than one request falling back.
+_BUSY_MAX_DEFER_S = 600.0
 _SPEEDS_LOCK = threading.Lock()
 
 
@@ -531,18 +534,20 @@ _PREPS_LOCK = threading.Lock()
 # The session that holds each helper Mac right now. A second model's start
 # waits for a holder that is running a request instead of displacing it —
 # a displace drops the request to this Mac mid-prefill.
-_HOLDERS: dict[str, tuple[Any, str]] = {}
+_HOLDERS: dict[str, tuple[Any, str, Any]] = {}
 _HOLDERS_LOCK = threading.Lock()
 
 
-def _set_holder(node_id: str | None, session: Any, model: str = "") -> None:
+def _set_holder(
+    node_id: str | None, session: Any, model: str = "", owner: Any = None
+) -> None:
     if node_id is None:
         return
     with _HOLDERS_LOCK:
         if session is None:
             _HOLDERS.pop(node_id, None)
         else:
-            _HOLDERS[node_id] = (session, model)
+            _HOLDERS[node_id] = (session, model, owner)
 
 
 def _drop_holder(node_id: str | None, session: Any) -> None:
@@ -554,17 +559,27 @@ def _drop_holder(node_id: str | None, session: Any) -> None:
             _HOLDERS.pop(node_id, None)
 
 
-def _busy_holder(node_id: str | None, mine: Any = None) -> str:
-    """The model whose request is using *node_id*'s helper, if any."""
+def _busy_holder(node_id: str | None) -> str:
+    """The model whose request is using *node_id*'s helper, if any.
+
+    A holder whose manager thread has died is no holder: nothing would ever
+    poll it again, so waiting on it would mean waiting for a restart.
+    """
     if node_id is None:
         return ""
     with _HOLDERS_LOCK:
         entry = _HOLDERS.get(node_id)
     if entry is None:
         return ""
-    session, model = entry
-    if session is mine or not getattr(session, "alive", False):
+    session, model, owner = entry
+    if not getattr(session, "alive", False):
         return ""
+    if owner is not None:
+        thread = getattr(owner, "_thread", None)
+        if getattr(owner, "_closed", False) or not (
+            thread is not None and thread.is_alive()
+        ):
+            return ""
     if getattr(session, "busy", lambda: False)():
         return model or "another model"
     return ""
@@ -659,10 +674,15 @@ class PrefillHelperManager:
         self._process = None
         self._session: PrefillHelperSession | None = None
         self._copy_ok = threading.Event()
-        # Set only by a real stop, close or re-configure: a queued retry or
-        # tick must not throw away a copy that is already running.
-        self._abort = threading.Event()
+        # Bumped only by a real stop, close or re-configure: a queued retry or
+        # tick must not throw away a copy that is already running. A start
+        # records the count it began with; a later bump interrupts it.
+        self._abort_seq = 0
         self._abort_reason: str | None = None
+        self._start_seq: int | None = None
+        self._closed = False
+        self._deferred_since: float | None = None
+        self._took_over = False
         self._noted: dict[str, float] = {}
         self._lock = threading.Lock()
         self._thread = threading.Thread(
@@ -693,7 +713,11 @@ class PrefillHelperManager:
     def _abort_for(self, reason: str) -> None:
         """Stop a start that is in progress, naming what stopped it."""
         self._abort_reason = reason
-        self._abort.set()
+        self._abort_seq += 1
+
+    def _aborted(self) -> bool:
+        """Whether something asked to stop since this start began."""
+        return self._start_seq is not None and self._abort_seq != self._start_seq
 
     def copy_files(self) -> None:
         self._copy_ok.set()
@@ -735,6 +759,7 @@ class PrefillHelperManager:
         self._commands.put(("stop",))
 
     def close(self) -> None:
+        self._closed = True
         self._abort_for("close")
         self._commands.put(("close",))
         self._thread.join(timeout=30)
@@ -844,6 +869,9 @@ class PrefillHelperManager:
                 if self._status.get("state") != "waiting":
                     logger.info("Prefill helper deferred: %s", error)
                 self._set("waiting", node_id=self.node_id, reason=str(error))
+            except _CancelledError as error:
+                self._set("stopped", node_id=self.node_id)
+                logger.info("Prefill helper start cancelled: %s", error)
             except _PermanentError as error:
                 wanted = False
                 self._set("error", reason=str(error))
@@ -855,11 +883,41 @@ class PrefillHelperManager:
     def _report(self, state: str, **fields: Any) -> None:
         self._set(state, node_id=self.node_id, **fields)
 
+    def _busy_refusal(self) -> str:
+        """The model holding *node_id* for a live request, if we must wait.
+
+        Waiting is capped: past ``_BUSY_MAX_DEFER_S`` this model takes the Mac
+        and the holder's in-flight requests fall back to this host, as they did
+        before the hold existed. The takeover then holds for the rest of this
+        start, so the check before the launch does not re-arm the clock.
+        """
+        if self._took_over:
+            return ""
+        busy = _busy_holder(self.node_id)
+        if not busy:
+            self._deferred_since = None
+            return ""
+        now = time.monotonic()
+        if self._deferred_since is None:
+            self._deferred_since = now
+            return busy
+        if now - self._deferred_since < _BUSY_MAX_DEFER_S:
+            return busy
+        logger.warning(
+            "Taking the prefill helper from %s after %.0f s of waiting; "
+            "its in-flight requests fall back to this Mac",
+            busy,
+            now - self._deferred_since,
+        )
+        self._deferred_since = None
+        self._took_over = True
+        return ""
+
     def _start(self) -> None:
         launcher = self.launcher or transport_for(self.node_id)
-        self._abort.clear()
-        self._abort_reason = None
-        busy = _busy_holder(self.node_id)
+        self._start_seq = self._abort_seq
+        self._took_over = False
+        busy = self._busy_refusal()
         if busy:
             raise _BusyHelper(f"another model is using the helper: {busy}")
         self._set("connecting", node_id=self.node_id)
@@ -886,6 +944,10 @@ class PrefillHelperManager:
                 target.name,
                 self.fixed_layers,
             )
+            # Before the copy too: it can delete older copies and move GBs.
+            busy = self._busy_refusal()
+            if busy:
+                raise _BusyHelper(f"another model is using the helper: {busy}")
             model_dir = _prepare_files(
                 launcher,
                 target,
@@ -895,7 +957,7 @@ class PrefillHelperManager:
                 self._report,
                 self._ask,
             )
-            busy = _busy_holder(self.node_id)
+            busy = self._busy_refusal()
             if busy:
                 raise _BusyHelper(f"another model is using the helper: {busy}")
             process, held = _launch_fitting(
@@ -906,7 +968,7 @@ class PrefillHelperManager:
                 held,
                 auto=self.fixed_layers is None,
                 report=self._report,
-                cancelled=self._abort.is_set,
+                cancelled=self._aborted,
                 host_name=computer_name(),
                 warm_tokens=self.chunk_tokens,
                 a8_min_tokens=self.a8_min_tokens,
@@ -937,7 +999,8 @@ class PrefillHelperManager:
         )
         self._saved = tuple(saved.get(k) for k in ("helper", "host", "extra", "alone"))
         self.attach(self._session)
-        _set_holder(self.node_id, self._session, Path(self.model_path).name)
+        _set_holder(self.node_id, self._session, Path(self.model_path).name, self)
+        self._deferred_since = None
         logger.info(
             "Prefill helper ready: %s holds %d layers on %s",
             Path(self.model_path).name,
@@ -958,8 +1021,8 @@ class PrefillHelperManager:
         self._copy_ok.clear()
         self._report("needs_files", **fields)
         while not self._copy_ok.wait(timeout=1.0):
-            if self._abort.is_set():
-                raise RuntimeError(
+            if self._aborted():
+                raise _CancelledError(
                     "cancelled by "
                     f"{self._abort_reason or 'stop'} while waiting to copy files"
                 )
@@ -977,10 +1040,10 @@ class PrefillHelperManager:
                 self._set(**status)
             if self._copy_ok.is_set():
                 prep.copy_files()
-            if self._abort.is_set():
+            if self._aborted():
                 prep.cancel()
                 prep.join()
-                raise RuntimeError(
+                raise _CancelledError(
                     f"cancelled by {self._abort_reason or 'stop'} while copying files"
                 )
             prep.join(timeout=1.0)
@@ -1011,8 +1074,10 @@ class PrefillHelperManager:
         except (OSError, ValueError):
             return {}
 
-    def _save_speeds(self) -> None:
-        session = self._session
+    def _save_speeds(self, session: Any = None) -> None:
+        session = session or self._session
+        if session is None:
+            return
         speeds = (
             session.unit_helper,
             session.unit_host,
@@ -1035,18 +1100,21 @@ class PrefillHelperManager:
                 temporary = self.speeds_path.with_suffix(".tmp")
                 temporary.write_text(json.dumps(data, indent=1))
                 os.replace(temporary, self.speeds_path)
-            except OSError as error:
+            except Exception as error:  # a save must never kill the manager
                 logger.warning("Could not save prefill helper speeds: %s", error)
                 return
         self._saved = speeds
 
     def _teardown(self) -> None:
         if self._session is not None:
-            self._save_speeds()
-            self.attach(None)
-            _drop_holder(self.node_id, self._session)
-            self._session.close()
+            session = self._session
             self._session = None
+            self.attach(None)
+            _drop_holder(self.node_id, session)
+            try:
+                self._save_speeds(session)
+            finally:
+                session.close()
         if self._process is not None:
             self._process.stop()
             self._process = None

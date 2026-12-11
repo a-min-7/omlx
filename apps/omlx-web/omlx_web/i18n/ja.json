@@ -1411,6 +1411,7 @@
   "modal.model_settings.prefill_helper_state_out_of_memory": "ran out of GPU memory for a prompt",
   "modal.model_settings.prefill_helper_state_offline": "{name} is unreachable ({reason}). Retrying.",
   "modal.model_settings.prefill_helper_state_stopped": "Stopped.",
+  "modal.model_settings.prefill_helper_state_waiting": "ヘルパーの空きを待っています: {reason}",
   "modal.model_settings.prefill_helper_state_error": "The helper could not start.",
   "modal.model_settings.prefill_helper_state_unloaded": "Starts when this model is loaded.",
   "modal.model_settings.prefill_helper_delete_and_copy": "Delete and copy",

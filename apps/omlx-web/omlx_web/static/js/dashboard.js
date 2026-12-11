@@ -3438,6 +3438,9 @@
                         return t('offline').replace('{name}', name).replace('{reason}', s.reason || '');
                     case 'stopped':
                         return s.reason ? s.reason + '.' : t('stopped');
+                    case 'waiting':
+                        // Another model's request holds the helper Mac.
+                        return t('waiting').replace('{reason}', s.reason || '');
                     case 'error':
                         return s.reason || t('error');
                     case 'unloaded':

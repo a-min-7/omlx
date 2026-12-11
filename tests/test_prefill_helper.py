@@ -3138,12 +3138,59 @@ def test_a_stop_does_cancel_the_file_wait(tmp_path):
     manager.close()
 
 
+@pytest.fixture(autouse=True)
+def _no_helper_holders():
+    """The holder registry is process-wide; no test may inherit another's."""
+    holders = getattr(manager_module, "_HOLDERS", None)
+    if holders is not None:
+        holders.clear()
+    yield
+    if holders is not None:
+        holders.clear()
+
+
+def test_a_holder_whose_manager_died_does_not_block(tmp_path):
+    """Nothing would poll a dead manager, so waiting would mean restarting."""
+    attached = []
+    fake = _FakeLauncher(None, missing=[], free=60 << 30)
+    holder = SimpleNamespace(alive=True, busy=lambda: True)
+    dead = SimpleNamespace(
+        _closed=False, _thread=SimpleNamespace(is_alive=lambda: False)
+    )
+    manager_module._set_holder("node-1", holder, "other-model", dead)
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None)
+    _wait_state(manager, "ready")
+    manager.close()
+
+
+def test_a_long_wait_ends_and_the_helper_is_taken(tmp_path, monkeypatch):
+    """A busy holder cannot starve a second model forever."""
+    monkeypatch.setattr(manager_module, "_BUSY_MAX_DEFER_S", 0.0)
+    attached = []
+    fake = _FakeLauncher(None, missing=[], free=60 << 30)
+    holder = SimpleNamespace(alive=True, busy=lambda: True)
+    owner = SimpleNamespace(
+        _closed=False, _thread=SimpleNamespace(is_alive=lambda: True)
+    )
+    manager_module._set_holder("node-1", holder, "other-model", owner)
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None)
+    _wait_state(manager, "waiting")
+    manager.retry()
+    _wait_state(manager, "ready")
+    manager.close()
+
+
 def test_a_helpers_busy_request_is_not_taken_from_it(tmp_path):
     """A second model waits while the holder runs a request on that Mac."""
     attached = []
     fake = _FakeLauncher(None, missing=[], free=60 << 30)
     holder = SimpleNamespace(alive=True, busy=lambda: True)
-    manager_module._set_holder("node-1", holder, "other-model")
+    owner = SimpleNamespace(
+        _closed=False, _thread=SimpleNamespace(is_alive=lambda: True)
+    )
+    manager_module._set_holder("node-1", holder, "other-model", owner)
     manager = None
     try:
         manager = _manager(fake, attached, tmp_path / "speeds.json")

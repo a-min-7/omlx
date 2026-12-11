@@ -1411,6 +1411,7 @@
   "modal.model_settings.prefill_helper_state_out_of_memory": "提示词的 GPU 内存不足",
   "modal.model_settings.prefill_helper_state_offline": "无法连接 {name}（{reason}）。正在重试。",
   "modal.model_settings.prefill_helper_state_stopped": "已停止。",
+  "modal.model_settings.prefill_helper_state_waiting": "等待辅助程序：{reason}",
   "modal.model_settings.prefill_helper_state_error": "辅助设备无法启动。",
   "modal.model_settings.prefill_helper_state_unloaded": "加载此模型时启动。",
   "modal.model_settings.prefill_helper_delete_and_copy": "删除并复制",
