@@ -171,6 +171,15 @@ class PrefillHelperSession:
     def alive(self) -> bool:
         return self.client.alive
 
+    def busy(self) -> bool:
+        """Whether a request is using this session right now.
+
+        A model's helper must not take the Mac from a session that is running
+        another model's prefill: the displaced request drops to the host mid-
+        prefill and loses the acceleration it was already paying for.
+        """
+        return bool(self.client.job_count())
+
     def accepts(self, tokens: int) -> bool:
         return self.alive and tokens >= self.min_tokens
 

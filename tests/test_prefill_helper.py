@@ -3080,3 +3080,81 @@ def test_release_host_drops_the_helper_macs_record_of_this_mac(tmp_path):
     record.write_text(json.dumps({"node_id": "studio-node", "name": "Studio"}))
     launcher.release_host(target, "studio-node", runner=run_there)
     assert not record.exists()
+
+
+def test_a_retry_during_the_file_wait_does_not_cancel_the_start(tmp_path):
+    """A queued start request is not a stop: it must not throw the copy away."""
+    attached = []
+    old = {"name": "Old", "bytes": 20 << 30, "used": 0.0}
+    fake = _FakeLauncher(
+        None, missing=["model-1.safetensors"], free=40 << 30, copies=[old]
+    )
+    starts = []
+    reach = fake.remote_info
+    fake.remote_info = lambda *args, **kwargs: (
+        starts.append(1),
+        reach(*args, **kwargs),
+    )[1]
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None)
+    _wait_state(manager, "needs_files")
+    manager.retry()
+    time.sleep(1.5)  # the wait polls once a second; give it a turn
+    assert len(starts) == 1, "a retry restarted the start and dropped the copy"
+    manager.copy_files()
+    _wait_state(manager, "ready")
+    manager.close()
+
+
+def test_saving_the_same_choice_again_does_not_cancel_the_start(tmp_path):
+    attached = []
+    old = {"name": "Old", "bytes": 20 << 30, "used": 0.0}
+    fake = _FakeLauncher(
+        None, missing=["model-1.safetensors"], free=40 << 30, copies=[old]
+    )
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None)
+    _wait_state(manager, "needs_files")
+    manager.configure("node-1", None)  # the same choice, as the UI re-sends it
+    time.sleep(1.5)
+    assert manager.status()["state"] == "needs_files"
+    manager.copy_files()
+    _wait_state(manager, "ready")
+    manager.close()
+
+
+def test_a_stop_does_cancel_the_file_wait(tmp_path):
+    attached = []
+    old = {"name": "Old", "bytes": 20 << 30, "used": 0.0}
+    fake = _FakeLauncher(
+        None, missing=["model-1.safetensors"], free=40 << 30, copies=[old]
+    )
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None)
+    _wait_state(manager, "needs_files")
+    manager.stop()
+    _wait_state(manager, "stopped")
+    assert fake.copied == [] and fake.deleted == []
+    manager.close()
+
+
+def test_a_helpers_busy_request_is_not_taken_from_it(tmp_path):
+    """A second model waits while the holder runs a request on that Mac."""
+    attached = []
+    fake = _FakeLauncher(None, missing=[], free=60 << 30)
+    holder = SimpleNamespace(alive=True, busy=lambda: True)
+    manager_module._set_holder("node-1", holder, "other-model")
+    manager = None
+    try:
+        manager = _manager(fake, attached, tmp_path / "speeds.json")
+        manager.configure("node-1", None)
+        status = _wait_state(manager, "waiting")
+        assert "other-model" in status["reason"]
+        assert fake.launched == [] and fake.servers == []
+        holder.busy = lambda: False
+        manager.retry()
+        _wait_state(manager, "ready")
+    finally:
+        manager_module._set_holder("node-1", None)
+        if manager is not None:
+            manager.close()
