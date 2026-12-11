@@ -752,6 +752,14 @@ class _PrefillWidthPlan:
     target: int
     target_live: int = 0
     source: str = "submit"
+    # The candidate widths the plan chose from (today's step first), so the
+    # line shows the ladder a wide-step host actually had.
+    widths: tuple[int, ...] = ()
+    # The route the chosen chunks were priced on (``_qwen4_text_gathered_
+    # pricing`` at the plan's own ``prompt_cache``); the gate re-derives it.
+    gathered_core: bool = False
+    gathered_chunks: int = 0
+    priced_chunks: int = 0
 
 
 @dataclass
@@ -2212,8 +2220,10 @@ class SchedulerConfig:
     # GiB at the failure as current went 22.88 -> 47.49, a 7.57 GiB sag.
     # The plan is sized against ``target_now - this`` because the submit
     # target cannot see the warm host. The window sets 8.0 and re-derives
-    # it from its own rows; 0.0 is today's plan (and 8.0 is 7.57 rounded
-    # up, so it plans 0.43 GiB below the measured warm target).
+    # it from its own rows (8.0 is 7.57 rounded up, so it plans 0.43 GiB
+    # below the measured warm target). Enabling the ladder with a sag of 0
+    # raises at scheduler init: planning against the live submit target is
+    # the 2026-12-11 configuration that dropped the helper.
     # ``OMLX_PREFILL_WIDTH_LADDER_SAG_GB`` overrides this at init.
     prefill_width_ladder_sag_gb: float = 0.0
     # When True (default), prefill yields GPU time to running decodes:
@@ -2739,6 +2749,19 @@ class Scheduler:
                     env_sag,
                 )
         self._prefill_width_ladder_sag_bytes = max(0, int(ladder_sag_gb * 1024**3))
+        if self._prefill_width_ladder and self._prefill_width_ladder_sag_bytes <= 0:
+            # A silent zero would size the plan against the live submit
+            # target with only the ladder margin, which is the 2026-12-11
+            # configuration that dropped the helper: refuse to start.
+            raise ValueError(
+                "prefill_width_ladder is enabled with "
+                "prefill_width_ladder_sag_gb=0: the plan would be sized "
+                "against the live submit target, the 2026-12-11 "
+                "configuration that dropped the helper. Set "
+                "prefill_width_ladder_sag_gb (or "
+                "OMLX_PREFILL_WIDTH_LADDER_SAG_GB) to the measured target "
+                "sag before enabling the ladder."
+            )
 
         self._align_paged_cache_block_size()
 
@@ -8076,18 +8099,29 @@ class Scheduler:
         return min(max(incremental, 0), self._PREFILL_CREEP_CAP_BYTES)
 
     def _ladder_candidate_widths(self, step: int) -> tuple[int, ...]:
-        """Ladder widths capped at today's step, so the ladder never widens."""
+        """Candidate widths: today's step first, then the fixed rungs below it.
+
+        The widest rung is the step itself, so a wide-step host
+        (``_qwen4_wide_prefill_step`` raises a long Qwen4 prompt's step to
+        8192) keeps today's width while everything fits and only narrows to
+        4096/3072/2048 under pressure. On the host's 4096 step the ladder is
+        unchanged: 4096 -> 3072 -> 2048. The ladder never widens past the
+        step.
+        """
+        step = int(step)
         widths: list[int] = []
+        if step > 0:
+            widths.append(step)
         for width in self._PREFILL_WIDTH_LADDER:
-            candidate = min(int(width), int(step))
+            candidate = min(int(width), step)
             if candidate > 0 and candidate not in widths:
                 widths.append(candidate)
         return tuple(widths)
 
-    def _ladder_step_transient(
+    def _ladder_step_price(
         self, n_tokens: int, cache_tokens: int, prompt_cache: Any = None
-    ) -> int:
-        """Price one ladder chunk with the admission transient bound.
+    ) -> tuple[int, bool]:
+        """Price one ladder chunk and report the route it was priced on.
 
         ``_admission_transient_bound`` is a floor-bound on
         ``_predicted_chunk_transient`` — the function the per-chunk sizer
@@ -8096,13 +8130,26 @@ class Scheduler:
         and it is the same function admission already charges and the
         abort-cap guard uses. A narrower chunk's bound is smaller, so the
         ladder still gains by narrowing.
+
+        The route comes from ``_qwen4_text_gathered_pricing`` with this
+        plan's ``prompt_cache``; the runtime gate re-derives it from the
+        live QSA cache types, which is why the plan line reports it (the
+        two can disagree).
+
+        The guarantee is bounded drift, not omniscience: a planned chunk
+        is guaranteed to run unshrunk only while ``current`` stays within
+        the creep projection (at most 3.6 GiB over the span) plus the
+        target sag, plus at most the 0.5 GiB ladder margin for a chunk
+        that was sized inside it. Beyond that the per-chunk gate narrows
+        and the helper is dropped — today's safety net, and exactly what
+        the property test's negative case pins.
         """
         gathered = self._qwen4_text_gathered_pricing(
             query_tokens=int(n_tokens),
             cache_tokens=int(cache_tokens),
             prompt_cache=prompt_cache,
         )
-        return max(
+        transient = max(
             0,
             int(
                 self._admission_transient_bound(
@@ -8110,6 +8157,7 @@ class Scheduler:
                 )
             ),
         )
+        return transient, gathered
 
     def plan_prefill(
         self,
@@ -8128,22 +8176,39 @@ class Scheduler:
         (``_PREFILL_WIDTH_LADDER``) whose predicted peak fits
         ``target - _PREFILL_LADDER_MARGIN_BYTES`` wins, where the peak is
         ``current_proj(context) + kv_exact + transient(width, context)``.
-        The first chunks before the steady state keep today's (narrowed)
-        step, so the gather-ahead ramp and its throughput shape are
-        unchanged; the ladder only ever narrows the steady-state width.
+        Today's step at that position is the widest rung, so a wide-step
+        host keeps its 8192 where today's grid has it and the ladder only
+        narrows. The first chunks before the steady state keep today's
+        (narrowed) step, so the gather-ahead ramp and its throughput shape
+        are unchanged.
 
         ``price`` is ``current_proj(end) + kv_exact + max_i transient(w_i)``
         — the frame the plan compares against admission's line. Boundary and
         stop clamps at submit only narrow a planned chunk at the same or an
         earlier context, so the price stays an upper bound on what the
-        schedule actually costs.
+        schedule actually costs. When even the narrowest width does not fit,
+        the plan takes and prices it: admission compares that price with
+        ``target`` and refuses (``_refuse_unfittable_plan``), while the
+        per-chunk gate and today's helper drop remain the runtime net.
 
         The grid is sized against ``target - prefill_width_ladder_sag_gb``:
         the submit target cannot see the host warm up, and the measured
         2026-12-11 balanced run lost 7.57 GiB of target between submit and
         the failure. ``target_live`` keeps the target the caller passed so
-        the line can show both, and a sag of zero leaves the plan exactly
-        as it was.
+        the line can show both, and the plan arithmetic is unchanged at a
+        sag of zero (the ladder may not be enabled with one; see
+        ``__init__``).
+
+        The runtime guarantee is conditional, not absolute: every scheduled
+        chunk runs unshrunk only while the actual ``current`` stays within
+        the projection plus the target sag, plus whatever the ladder margin
+        and the observed-max floor add on top. Beyond that
+        ``_adaptive_chunk_size`` narrows the chunk and ``_plan_helper_chunk``
+        drops the helper by design — today's safety net, not a regression.
+        ``tests/test_prefill_width_ladder.py:206`` pins the admitted case
+        with a drifted current; ``tests/test_prefill_width_ladder.py:229``
+        is the negative case where the drift passes that bound and the drop
+        happens.
         """
         target_live = int(target)
         target_plan = max(
@@ -8169,6 +8234,22 @@ class Scheduler:
         processed = 0
         remaining = max(int(total_tokens), 0)
         max_transient = 0
+        # Route accounting: the first chosen chunk's route and how many of
+        # the chosen chunks priced gathered. The gate re-derives the route
+        # from the live cache, so the line must show what the plan assumed.
+        first_gathered: bool | None = None
+        gathered_chunks = 0
+        priced_chunks = 0
+
+        def record_chosen(transient: int, gathered: bool) -> None:
+            nonlocal max_transient, first_gathered, gathered_chunks, priced_chunks
+            max_transient = max(max_transient, transient)
+            if first_gathered is None:
+                first_gathered = gathered
+            priced_chunks += 1
+            if gathered:
+                gathered_chunks += 1
+
         while remaining > 0:
             cache_tokens = int(start_tokens) + processed
             today = Scheduler._chunk_step_tokens(self, processed, remaining, len(grid))
@@ -8179,31 +8260,31 @@ class Scheduler:
             if ramp:
                 # The gather-ahead ramp: today's narrowed step, unchanged.
                 n = min(today, remaining)
-                max_transient = max(
-                    max_transient,
-                    self._ladder_step_transient(n, cache_tokens, prompt_cache),
-                )
+                record_chosen(*self._ladder_step_price(n, cache_tokens, prompt_cache))
             else:
-                n = min(widths[-1], remaining)
-                for width in widths:
-                    candidate = min(width, remaining)
-                    transient = self._ladder_step_transient(
+                # Today's step at this position is the widest rung: a wide-
+                # step host spaces its grid to end on the wide boundary, so
+                # the ladder must not widen a chunk today would run narrower.
+                today = min(today, remaining)
+                candidates = (today,) + tuple(w for w in widths if w < today)
+                n = candidates[-1]
+                chosen: tuple[int, bool] | None = None
+                for candidate in candidates:
+                    priced = self._ladder_step_price(
                         candidate, cache_tokens, prompt_cache
                     )
                     if (
-                        current_proj(cache_tokens) + max(int(kv_exact), 0) + transient
+                        current_proj(cache_tokens) + max(int(kv_exact), 0) + priced[0]
                         <= fit_limit
                     ):
                         n = candidate
-                        max_transient = max(max_transient, transient)
+                        chosen = priced
                         break
-                else:
+                if chosen is None:
                     # Even the narrowest width does not fit: take it and let
                     # the gate (and today's drop) make the call.
-                    transient = self._ladder_step_transient(
-                        n, cache_tokens, prompt_cache
-                    )
-                    max_transient = max(max_transient, transient)
+                    chosen = self._ladder_step_price(n, cache_tokens, prompt_cache)
+                record_chosen(*chosen)
             n = max(1, n)
             grid.append(n)
             processed += n
@@ -8222,6 +8303,10 @@ class Scheduler:
             current_submit=int(current_proj(int(start_tokens))),
             target=target_plan,
             target_live=target_live,
+            widths=widths,
+            gathered_core=bool(first_gathered),
+            gathered_chunks=gathered_chunks,
+            priced_chunks=priced_chunks,
         )
 
     def _plan_prefill_at_submit(self, state: _PrefillState) -> "_PrefillWidthPlan":
@@ -8306,7 +8391,14 @@ class Scheduler:
     def _log_prefill_schedule(
         self, request: "Request", plan: "_PrefillWidthPlan"
     ) -> None:
-        """Log a request's planned width ladder once, at submit."""
+        """Log a request's planned width ladder once, at submit.
+
+        ``grid=`` is authoritative: it holds the widths the schedule will
+        run. ``ladder=`` names the candidate widths derived from
+        ``_base_prefill_step_size`` at plan start, so on a wide-step host
+        with a narrow first chunk the steady 8192 rung can be absent from
+        ``ladder=`` while ``grid=`` uses it.
+        """
         try:
             prompt_tokens = int(getattr(request, "num_prompt_tokens", 0) or 0)
             if prompt_tokens <= Scheduler._LONG_PREFILL_LOG_TOKENS:
@@ -8318,10 +8410,12 @@ class Scheduler:
                 else:
                     runs.append((int(width), 1))
             schedule = ",".join(f"{width}x{count}" for width, count in runs)
+            ladder = ",".join(str(int(width)) for width in getattr(plan, "widths", ()))
             gib = float(1024**3)
             logger.info(
                 "long_prefill[plan] req=%s source=%s prompt_tokens=%d "
                 "start_tokens=%d planned_tokens=%d chunk_count=%d grid=%s "
+                "ladder=%s gathered_core=%s gathered_chunks=%d/%d "
                 "price_gib=%.2f target_gib=%.2f target_plan_gib=%.2f "
                 "margin_gib=%.2f "
                 "current_submit_gib=%.2f kv_exact_gib=%.2f creep_cap_gib=%.2f",
@@ -8332,6 +8426,10 @@ class Scheduler:
                 int(plan.total_tokens),
                 len(plan.grid),
                 schedule,
+                ladder,
+                "yes" if getattr(plan, "gathered_core", False) else "no",
+                int(getattr(plan, "gathered_chunks", 0)),
+                int(getattr(plan, "priced_chunks", 0)),
                 plan.price / gib,
                 int(getattr(plan, "target_live", plan.target)) / gib,
                 int(plan.target) / gib,
@@ -8342,6 +8440,72 @@ class Scheduler:
             )
         except Exception:  # noqa: BLE001 - diagnostics must never fail a prefill
             logger.debug("prefill schedule log failed", exc_info=True)
+
+    def _refuse_unfittable_plan(
+        self,
+        request: "Request",
+        plan: "_PrefillWidthPlan",
+        *,
+        current: int,
+    ) -> "_PreflightRejection":
+        """Refuse a plan whose price exceeds the target it was sized against.
+
+        Admission compares ``est.estimated`` with ``_admission_limit_bytes``
+        (hard limit / watermark / limit x safety), while ``plan_prefill``
+        sizes chunks against ``_prefill_peak_target() - sag - margin``. The
+        two lines differ, and the planner deliberately takes the narrowest
+        width even when it does not fit, so a price above its own target
+        could otherwise be admitted and the per-chunk gate would drop the
+        helper mid-prefill. Comparing the plan with its own target up front
+        turns that into a refusal with the numbers, after the same one-shot
+        eviction attempt the other admission paths make.
+
+        The eviction asks for ``plan.target`` — the live target minus the
+        sag — which is headroom the per-chunk gate would not itself ask
+        for. That is deliberate (a plan that only fits by the forecast is
+        a plan the gate may drop), but it can evict an idle co-tenant, so
+        with Qwen4 as production this is a policy decision, not a free
+        reclaim.
+        """
+        Scheduler._log_prefill_schedule(self, request, plan)
+        narrowest = min(plan.grid) if plan.grid else 0
+        logger.warning(
+            "long_prefill[refuse] req=%s reason=plan_price_over_target "
+            "plan_price_gib=%.2f target_plan_gib=%.2f target_gib=%.2f "
+            "narrowest_width=%d total_tokens=%d source=%s",
+            getattr(request, "request_id", "?"),
+            int(plan.price) / 1024**3,
+            int(plan.target) / 1024**3,
+            int(getattr(plan, "target_live", plan.target)) / 1024**3,
+            narrowest,
+            int(plan.total_tokens),
+            plan.source,
+        )
+        self._raise_prefill_eviction_if_available(
+            request_id=request.request_id,
+            current=int(current),
+            target_cap=int(plan.target),
+            predicted_transient=max(0, int(plan.price) - int(current)),
+            requested_tokens=narrowest,
+            reason="prefill_width_plan",
+        )
+        gib = float(1024**3)
+        message = (
+            f"Prefill plan would require ~{format_bytes(int(plan.price))} "
+            f"({int(plan.total_tokens)} tokens, narrowest width "
+            f"{narrowest}) but the planned chunk target is "
+            f"{format_bytes(int(plan.target))} "
+            f"({format_bytes(int(getattr(plan, 'target_live', plan.target)))} "
+            f"live target minus {format_bytes(int(getattr(plan, 'target_live', plan.target)) - int(plan.target))} "
+            f"sag = {plan.target / gib:.2f}GiB). Every scheduled chunk must "
+            "fit the per-chunk gate or the helper is dropped. Reduce "
+            "context length."
+        )
+        return _PreflightRejection(
+            message=message,
+            estimated_bytes=int(plan.price),
+            limit_bytes=int(plan.target),
+        )
 
     def _plan_prefill_for_admission(
         self,
@@ -8370,8 +8534,7 @@ class Scheduler:
         def current_proj(context_tokens: int) -> int:
             return current_submit + self._ladder_creep_bytes(context_tokens, start)
 
-        return Scheduler.plan_prefill(
-            self,
+        plan = self.plan_prefill(
             request,
             target,
             current_proj,
@@ -8380,6 +8543,10 @@ class Scheduler:
             kv_exact=int(kv_exact),
             prompt_cache=getattr(request, "prompt_cache", None),
         )
+        # The plan was made before submit; name it so the plan line (logged
+        # once the schedule is built) says which admission-sized grid ran.
+        plan.source = "admission"
+        return plan
 
     def _helper_chunk_grid(self, state: _PrefillState) -> list[int]:
         if self._prefill_width_ladder:
@@ -14807,6 +14974,7 @@ class Scheduler:
         hard_limit = self._admission_limit_bytes()
         peak = est.kv_exact + est.transient
 
+        plan = None
         if self._prefill_width_ladder:
             plan = Scheduler._plan_prefill_for_admission(
                 self,
@@ -14839,6 +15007,18 @@ class Scheduler:
             loop_label="preflight",
             kv_exact=int(est.kv_exact),
         )
+
+        if (
+            plan is not None
+            and int(plan.target) > 0
+            and int(plan.price) > int(plan.target)
+        ):
+            # The plan's own line is tighter than admission's: a price above
+            # it means the per-chunk gate will narrow or drop the helper.
+            # Refuse here rather than admit a prefill that cannot run.
+            return Scheduler._refuse_unfittable_plan(
+                self, request, plan, current=current
+            )
 
         if est.estimated > hard_limit:
             # Try LRU eviction first (upstream's predictive-throttle

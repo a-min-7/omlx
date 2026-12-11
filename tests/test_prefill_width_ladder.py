@@ -14,8 +14,11 @@ the scheduler prices is exactly ``T``.
 """
 
 import logging
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+import pytest
 
 from omlx.scheduler import (
     Scheduler,
@@ -47,8 +50,14 @@ class _LadderMonitor:
     def estimate_resident_kv_bytes(tokens, chunk_tokens=1):
         return int(tokens) * 128 * 1024
 
+    @staticmethod
+    def qwen4_gathered_prefill_route(query_tokens, cache_tokens):
+        # Gathered while the context plus query fits the shared budget; the
+        # route therefore changes partway through a long plan.
+        return int(cache_tokens) + int(query_tokens) < 300_000
 
-def _scheduler(*, ladder: bool) -> Scheduler:
+
+def _scheduler(*, ladder: bool, sag_gb: float = 0.0) -> Scheduler:
     model = MagicMock()
     model.layers = []
     tokenizer = MagicMock()
@@ -62,6 +71,10 @@ def _scheduler(*, ladder: bool) -> Scheduler:
     scheduler = Scheduler(model=model, tokenizer=tokenizer, config=config)
     scheduler.memory_monitor = _LadderMonitor()
     scheduler._prefill_width_ladder = ladder
+    # Planner fixture: set directly so the arithmetic tests can run at a
+    # zero sag. The init-time refusal of ladder-on + sag 0 is exercised
+    # through SchedulerConfig in test_enabling_the_ladder_without_a_sag.
+    scheduler._prefill_width_ladder_sag_bytes = int(sag_gb * GIB)
     scheduler._memory_guard_tier = "balanced"
     scheduler._memory_ceiling_bytes = int(84 * GIB)
     scheduler._memory_hard_limit_bytes = int(80 * GIB)
@@ -107,16 +120,6 @@ def _plan(scheduler, *, total, target, current_submit, kv_exact=0, start=0):
         start_tokens=start,
         total_tokens=total,
         kv_exact=kv_exact,
-    )
-
-
-def _chunk_peak(scheduler, *, n, cache_tokens, start, current_submit, kv_exact):
-    """The plan's own per-chunk frame at a real context."""
-    return (
-        int(current_submit)
-        + scheduler._ladder_creep_bytes(cache_tokens, start)
-        + int(kv_exact)
-        + scheduler._admission_transient_bound(n, cache_tokens)
     )
 
 
@@ -167,51 +170,101 @@ def test_the_margin_shrinks_the_choice_as_the_target_tightens():
     assert {w for w in tight.grid} <= {w for w in loose.grid} | {2048}
 
 
-def test_admitted_plan_passes_every_chunk_under_the_projected_creep():
-    """The plan's property: if admission admits, every chunk fits the gate.
+def _measured_gate_scheduler(sag_gb: float = 7.57) -> Scheduler:
+    scheduler = _measured_scheduler(sag_gb=sag_gb)
+    # _adaptive_chunk_size returns early unless the soft limit is set.
+    scheduler._memory_limit_bytes = int(60 * GIB)
+    return scheduler
 
-    The gate's own condition (``_adaptive_chunk_size``) is
-    ``current + predicted <= target``; the plan prices the same frame with
-    the projected current, the full KV charge and the admission bound (a
-    floor on the gate's predictor), so the planned peak can never pass the
-    gate's line by what the plan omits.
-    """
-    scheduler = _scheduler(ladder=True)
-    cases = [
-        (250_000, int(8 * GIB), 0, 0),
-        (250_000, int(10 * GIB), int(2 * GIB), int(1 * GIB)),
-        (400_000, int(16 * GIB), int(4 * GIB), int(2 * GIB)),
-        (120_000, int(6 * GIB), int(1 * GIB), 0),
-    ]
-    checked = 0
-    for total, target, current_submit, kv_exact in cases:
-        plan = _plan(
-            scheduler,
-            total=total,
-            target=target,
-            current_submit=current_submit,
-            kv_exact=kv_exact,
+
+def _gate_at(scheduler: Scheduler, *, width, ctx, current) -> int:
+    scheduler._current_usage_bytes = lambda **_: int(current)
+    return scheduler._adaptive_chunk_size(
+        width,
+        request_id="req-ladder",
+        loop_label="chunked_step",
+        kv_len=ctx,
+        gathered_core=False,
+    )
+
+
+def _drifting_frames(plan, scheduler, drift: int):
+    """Yield (ctx, width, current) for the plan at a current drift."""
+    ctx = 0
+    for width in plan.grid:
+        yield (
+            ctx,
+            width,
+            int(plan.current_submit)
+            + scheduler._ladder_creep_bytes(ctx, plan.start_tokens)
+            + int(plan.kv_exact)
+            + int(drift),
         )
-        if plan.price > target:
-            continue
-        ctx = 0
-        for width in plan.grid:
-            peak = _chunk_peak(
-                scheduler,
-                n=width,
-                cache_tokens=ctx,
-                start=0,
-                current_submit=current_submit,
-                kv_exact=kv_exact,
-            )
-            assert peak <= target, (
-                f"admitted plan at {plan.price / GIB:.2f} GiB schedules a "
-                f"{width}-token chunk at {ctx} that peaks at {peak / GIB:.2f} "
-                f"against {target / GIB:.2f}"
-            )
-            ctx += width
-            checked += 1
-    assert checked > 20
+        ctx += width
+
+
+def test_the_admitted_plan_passes_the_real_gate_under_a_drifted_current():
+    """Admit => every scheduled chunk survives the real per-chunk gate.
+
+    The gate is ``_adaptive_chunk_size``, the function whose ``allowed < n``
+    drops the helper, not the plan's own frame. The actual ``current`` is
+    the plan's projection (submit + creep + resident KV) plus the full sag:
+    the host is warmer than the plan assumed by every GiB the forecast
+    reserved, which is drift the submit-time target could not see.
+    """
+    scheduler = _measured_gate_scheduler(sag_gb=7.57)
+    plan = _measured_plan(scheduler)
+    assert plan is not None
+    assert plan.price <= plan.target
+    drift = int(plan.target_live) - int(plan.target)
+    assert drift > 0
+    for ctx, width, current in _drifting_frames(plan, scheduler, drift):
+        allowed = _gate_at(scheduler, width=width, ctx=ctx, current=current)
+        assert allowed == width, (
+            f"admitted plan schedules {width} at {ctx}, the gate allows "
+            f"{allowed} at current {current / GIB:.2f} GiB"
+        )
+
+
+def test_a_current_drifted_past_the_plans_slack_drops_the_chunk():
+    """The counter-case: the same plan DOES drop when the drift is bigger.
+
+    One GiB past the full sag the gate narrows the late wide chunks, which
+    is the helper drop the plan exists to avoid: the property test above
+    can fail, and today's drop is still the safety net behind it.
+    """
+    scheduler = _measured_gate_scheduler(sag_gb=7.57)
+    plan = _measured_plan(scheduler)
+    sag = int(plan.target_live) - int(plan.target)
+    dropped = 0
+    for ctx, width, current in _drifting_frames(plan, scheduler, sag + GIB):
+        if _gate_at(scheduler, width=width, ctx=ctx, current=current) < width:
+            dropped += 1
+    assert 0 < dropped < len(plan.grid)
+
+
+def test_the_plan_bound_is_a_floor_on_the_gate_predictor():
+    """The plan prices with a bound the gate's predictor cannot undercut.
+
+    ``_ladder_step_price`` uses ``_admission_transient_bound``; the gate
+    sizes with ``_predicted_chunk_transient``. The bound is their max with
+    the session's observed floor, so pricing with it cannot make the plan
+    promise more than the gate will charge. Changing the plan side to the
+    smaller function would shrink every measured price.
+    """
+    scheduler = _scheduler(ladder=False)
+    for n, kv in [(256, 0), (1024, 1_024), (2048, 100_000), (4096, 700_000)]:
+        bound = scheduler._admission_transient_bound(n, kv)
+        predicted = scheduler._predicted_chunk_transient(n, kv)
+        assert bound >= predicted
+
+    # The observed-max floor is the case that makes the bound strictly
+    # larger: a plan priced with the prediction alone would undercut it.
+    def observed_max(gathered_core: bool) -> int:
+        return int(2 * GIB)
+
+    scheduler._prefill_transient_tracker.observed_max_bytes_for = observed_max
+    assert scheduler._admission_transient_bound(256, 0) >= int(2 * GIB)
 
 
 def test_the_ladder_off_grid_is_byte_identical_to_todays():
@@ -414,7 +467,7 @@ def test_the_runner_measures_one_peak_per_emitted_row(monkeypatch, caplog):
     assert "actual_peak_gib=43.00" in lines[0]
 
 
-def _constructed(model_type, *, ladder: bool) -> Scheduler:
+def _constructed(model_type, *, ladder: bool, sag_gb: float = 8.0) -> Scheduler:
     model = MagicMock()
     model.layers = []
     model.model_type = model_type
@@ -425,6 +478,7 @@ def _constructed(model_type, *, ladder: bool) -> Scheduler:
         prefill_step_size=4096,
         chunked_prefill=True,
         prefill_width_ladder=ladder,
+        prefill_width_ladder_sag_gb=sag_gb,
         paged_cache_block_size=0,
     )
     return Scheduler(model=model, tokenizer=tokenizer, config=config)
@@ -436,6 +490,23 @@ def test_the_ladder_only_applies_to_a_qwen4_helper(monkeypatch):
     assert _constructed("qwen4_moe", ladder=True)._prefill_width_ladder is True
     assert _constructed("llama", ladder=True)._prefill_width_ladder is False
     assert _constructed("qwen4_moe", ladder=False)._prefill_width_ladder is False
+
+
+def test_enabling_the_ladder_without_a_sag_is_a_startup_error(monkeypatch):
+    """Ladder-on with a zero sag is the 2026-12-11 configuration: refuse."""
+    monkeypatch.delenv("OMLX_PREFILL_WIDTH_LADDER", raising=False)
+    monkeypatch.delenv("OMLX_PREFILL_WIDTH_LADDER_SAG_GB", raising=False)
+    with pytest.raises(ValueError, match="prefill_width_ladder_sag_gb"):
+        _constructed("qwen4_moe", ladder=True, sag_gb=0.0)
+    # The ladder off is unaffected by a zero sag, and a model the ladder
+    # does not apply to can still be constructed with one.
+    assert (
+        _constructed("qwen4_moe", ladder=False, sag_gb=0.0)._prefill_width_ladder
+        is False
+    )
+    assert _constructed("llama", ladder=True, sag_gb=0.0)._prefill_width_ladder is False
+    # 8.0 is the window's setting and passes the gate.
+    assert _constructed("qwen4_moe", ladder=True, sag_gb=8.0)._prefill_width_ladder
 
 
 def test_short_prompts_log_no_plan():
@@ -494,13 +565,12 @@ def test_a_warm_target_picks_2048_at_980k():
     assert warm.price < cold.price
 
 
-def _measured_scheduler(*, sag_gb: float) -> Scheduler:
+def _measured_scheduler(*, sag_gb: float, ladder: bool = True) -> Scheduler:
     """A scheduler whose live target is the measured 71.52 GiB exactly."""
-    scheduler = _scheduler(ladder=True)
+    scheduler = _scheduler(ladder=ladder, sag_gb=sag_gb)
     scheduler._memory_abort_limit_bytes = int(200 * GIB)
     scheduler._prefill_headroom_safety = 1.0
     scheduler._memory_hard_limit_bytes = int(71.52 * GIB)
-    scheduler._prefill_width_ladder_sag_bytes = int(sag_gb * GIB)
     return scheduler
 
 
@@ -515,7 +585,10 @@ def _measured_plan(scheduler: Scheduler):
 
 
 def test_sag_zero_is_byte_identical_to_the_plan_without_the_forecast():
-    plan = _measured_plan(_measured_scheduler(sag_gb=0.0))
+    # Ladder-on with sag 0 is now refused at init (that is the 2026-12-11
+    # configuration); the planner itself is still pinned at the f725767d
+    # arithmetic, which is what "default 0 is unchanged" means.
+    plan = _measured_plan(_measured_scheduler(sag_gb=0.0, ladder=False))
     assert plan is not None
     assert plan.target_live == int(71.52 * GIB)
     assert plan.target == plan.target_live
@@ -561,5 +634,81 @@ def test_the_plan_line_shows_the_live_and_forecast_targets(caplog):
         if record.getMessage().startswith("long_prefill[plan]")
     ]
     assert len(lines) == 1
+    assert "source=submit" in lines[0]
+    assert "ladder=4096,3072,2048" in lines[0]
     assert "target_gib=71.52" in lines[0]
     assert "target_plan_gib=63.52" in lines[0]
+
+
+def test_the_plan_line_reports_the_route_it_priced(caplog):
+    """The plan prices with ``request.prompt_cache``; the gate re-derives it."""
+    scheduler = _measured_scheduler(sag_gb=8.0)
+    scheduler._current_usage_bytes = lambda **_: int(22.88 * GIB)
+    state = _state(_request(400_000), total=400_000)
+    with caplog.at_level(logging.INFO, logger="omlx.scheduler"):
+        scheduler._helper_chunk_grid(state)
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("long_prefill[plan]")
+    ]
+    assert len(lines) == 1
+    assert "gathered_core=yes" in lines[0]
+    match = re.search(r"gathered_chunks=(\d+)/(\d+)", lines[0])
+    assert match is not None
+    gathered, priced = int(match.group(1)), int(match.group(2))
+    # The route changes partway through the plan: some chunks priced
+    # gathered, the rest dense. Logging one flag could hide that.
+    assert 0 < gathered < priced
+
+
+def test_a_wide_step_host_keeps_its_width_with_headroom():
+    """8192 is the widest rung where the host's step is 8192 (t4's cap)."""
+    scheduler = _scheduler(ladder=True)
+    assert scheduler._ladder_candidate_widths(8192) == (8192, 4096, 3072, 2048)
+    assert scheduler._ladder_candidate_widths(4096) == (4096, 3072, 2048)
+
+    scheduler._qwen4_wide_prefill_step = 8192
+    scheduler._qwen4_wide_first_chunk = True
+    scheduler._current_usage_bytes = lambda **_: 0
+    grid = scheduler._helper_chunk_grid(_state(_request(40_000), total=40_000))
+    assert max(grid) == 8192
+
+    # With headroom the ladder is byte-identical to today's wide-step grid.
+    off = _scheduler(ladder=False)
+    off._qwen4_wide_prefill_step = 8192
+    off._qwen4_wide_first_chunk = True
+    off._current_usage_bytes = lambda **_: 0
+    assert grid == off._helper_chunk_grid(_state(_request(40_000), total=40_000))
+
+
+def test_admission_admits_a_fitting_plan_and_carries_the_grid():
+    scheduler = _measured_gate_scheduler(sag_gb=8.0)
+    scheduler._prefill_memory_guard = True
+    scheduler._current_usage_bytes = lambda **_: 0
+    request = _request(100_000)
+    assert scheduler._preflight_memory_check(request) is None
+    plan = request._prefill_width_plan
+    assert plan is not None
+    assert plan.source == "admission"
+    assert plan.price <= plan.target
+    assert sum(plan.grid) == plan.total_tokens
+
+
+def test_admission_refuses_a_plan_that_exceeds_its_own_target():
+    """plan.price is compared with plan.target, not admission's looser line."""
+    scheduler = _measured_gate_scheduler(sag_gb=8.0)
+    scheduler._prefill_memory_guard = True
+    # The fixture monitor prices ~120 GiB of KV at 980k: even the narrowest
+    # ladder width cannot fit the planned target.
+    scheduler._current_usage_bytes = lambda **_: 0
+    request = _request(980_221)
+    rejection = scheduler._preflight_memory_check(request)
+    assert rejection is not None
+    plan = request._prefill_width_plan
+    assert plan is not None
+    assert plan.price > plan.target
+    assert rejection.estimated_bytes == int(plan.price)
+    assert rejection.limit_bytes == int(plan.target)
+    assert rejection.estimated_bytes > rejection.limit_bytes
+    assert "planned chunk target" in rejection.message
