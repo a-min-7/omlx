@@ -343,6 +343,13 @@ def remote_info(target: AgentTarget, *, host: dict | None = None) -> dict:
     if not enumerated:
         # The reserve lives in manager; import it here so the constant stays single-sourced
         # (a module-level import would be circular: manager imports this module).
+        #
+        # Two deliberate conservatisms, so neither is later read as a bug:
+        # _OS_BYTES (16 GiB) is subtracted here while the enumerated path applies no
+        # reserve at this point (the daemon's and the manager's reserves land elsewhere),
+        # so a derived budget is systematically smaller than an enumerated one on the
+        # same host -- the safe direction. And ram_available already excludes in-use
+        # memory, so the subtraction is a floor on top of whatever the OS holds.
         from .manager import _OS_BYTES
         ram = int(info.get("ram_available") or 0)
         # The enumerated path above adds back the memory of a session already

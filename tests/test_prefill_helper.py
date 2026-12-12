@@ -2324,9 +2324,19 @@ def test_a_helper_daemon_is_planned_with_the_room_it_keeps(monkeypatch):
     info["budgets"] = [41 * gib]
     memory = helper_routes._check("n")["rows"][3]
     assert memory["status"] == "warn" and "derived" in memory["detail"]
+    assert "discrete" in memory["detail"]
+    # No budget AND an enumeration failure: the row must say the measurement
+    # failed, not that the accelerator has no memory (#108, t4's finding).
     info["budgets"] = []
     memory = helper_routes._check("n")["rows"][3]
     assert (memory["status"], memory["gpus"], memory["bytes"]) == ("fail", 0, 0)
+    assert "could not enumerate" in memory["detail"]
+    assert "no usable system-memory figure" in memory["detail"]
+    assert "no GPU memory at all" not in memory["detail"]
+    # A genuine zero with working enumeration keeps the original wording.
+    info["gpu_enumeration"] = "ok"
+    memory = helper_routes._check("n")["rows"][3]
+    assert "no GPU memory at all" in memory["detail"]
 
 
 # ---------------------------------------------------------------------------

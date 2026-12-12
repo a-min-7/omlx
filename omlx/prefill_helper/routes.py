@@ -225,20 +225,39 @@ def _check(node_id: str) -> dict:
         "bytes": sum(budgets),
     }
     if "budgets" in info and not any(budgets):
-        # No GPU reported any room. That is not a healthy helper with a small
-        # budget: nothing can be re-armed on it, and the check must say so.
-        memory.update(
-            status="fail",
-            detail="the helper reports no GPU memory at all; "
-            "no session can be re-armed",
-        )
+        # Nothing can be re-armed, and the check must say so. Two different
+        # facts hide here: a helper that reported zero room, and one that
+        # could not measure at all (#108). The second must not read as the
+        # first -- "no GPU memory" would be a memory claim produced by an
+        # enumeration failure.
+        if info.get("gpu_enumeration") == "failed":
+            # "No usable figure", not "no figure": the derivation also comes
+            # up empty when total RAM exists but is at or below the OS reserve,
+            # and a sentence that says the figure was missing would claim a
+            # failed measurement where the measurement was present.
+            memory.update(
+                status="fail",
+                detail="the helper could not enumerate its GPUs and no "
+                "usable system-memory figure was available to derive a budget "
+                "from (absent, or below the OS reserve); no session can be "
+                "re-armed",
+            )
+        else:
+            memory.update(
+                status="fail",
+                detail="the helper reports no GPU memory at all; "
+                "no session can be re-armed",
+            )
     elif info.get("gpu_enumeration") == "failed":
         # #108/#110: the helper could not enumerate its GPU, so this budget is
-        # derived from system RAM. Say so instead of reporting a healthy number.
+        # derived from system RAM. Say so instead of reporting a healthy number,
+        # and say the figure may not describe a discrete GPU's memory -- with no
+        # GPU list the payload carries no type signal, so this cannot be gated.
         memory.update(
             status="warn",
             detail="the helper could not enumerate its GPUs; this budget is "
-            "derived from system RAM, not from a GPU query",
+            "derived from system RAM, not from a GPU query, and may not "
+            "describe a discrete GPU's memory",
         )
     if "budgets" in info:
         memory["gpus"] = len(budgets)
