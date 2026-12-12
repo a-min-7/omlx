@@ -8616,7 +8616,19 @@ class Scheduler:
                     loop_label="chunked_step",
                     request_id=state.request.request_id,
                 )
-            except (_PrefillEvictionNeeded, PrefillMemoryExceededError):
+            except _PrefillEvictionNeeded:
+                # The pause is transient: the caller (_advance_chunked_prefills
+                # / the first-chunk path) keeps this state and requeues the
+                # request, so the helper job is still valid and the session
+                # must not be dropped here. Dropping it is what made every
+                # eviction pause cost the helper, even when the eviction then
+                # found headroom (2026-12-12 soak: pause at .748,
+                # reclaim_pool headroom_available at .968, session gone).
+                # The next plan can still narrow and drop if the budget stays
+                # tight (allowed < n); this holds the session across the
+                # pause, it does not promise the same width afterwards.
+                raise
+            except PrefillMemoryExceededError:
                 Scheduler._drop_helper(self, state, "memory guard paused the prefill")
                 raise
             if allowed < n:
