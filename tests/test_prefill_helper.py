@@ -3220,11 +3220,14 @@ def test_only_one_start_per_helper_mac_at_a_time(tmp_path):
         status = _wait_state(manager, "waiting")
         assert "starting a helper" in status["reason"]
         assert fake.launched == []
-    finally:
         lock.release()
-    manager.retry()  # the backoff is 15 s; ask again now that the lock is free
-    _wait_state(manager, "ready")
-    manager.close()
+        manager.retry()  # the backoff is 15 s; ask again now that it is free
+        _wait_state(manager, "ready")
+    finally:
+        if lock.locked():
+            lock.release()
+        if manager is not None:
+            manager.close()
 
 
 def test_a_displaced_manager_stands_down_instead_of_taking_the_mac_back(tmp_path):
@@ -3239,10 +3242,66 @@ def test_a_displaced_manager_stands_down_instead_of_taking_the_mac_back(tmp_path
         _closed=False, _thread=SimpleNamespace(is_alive=lambda: True)
     )
     manager_module._set_holder("node-1", other, "other-model", owner)
-    # The socket dies abruptly (the process was signalled), not the polite stop.
-    manager._session.client.close()
-    status = _wait_state(manager, "stopped", reason="other-model", timeout=15)
-    time.sleep(1.0)
-    assert len(fake.launched) == launched, "the displaced manager restarted itself"
-    assert manager.status()["state"] == "stopped"
-    manager.close()
+    try:
+        # The socket dies abruptly (the process was signalled), not the polite stop.
+        manager._session.client.close()
+        _wait_state(manager, "stopped", reason="other-model", timeout=15)
+        time.sleep(1.0)
+        assert len(fake.launched) == launched, "the displaced manager restarted itself"
+        assert manager.status()["state"] == "stopped"
+    finally:
+        manager.close()
+
+
+def test_an_old_idle_holder_does_not_look_like_a_displacement(tmp_path):
+    """A connection that dies long after another model took the Mac is a blip."""
+    attached = []
+    fake = _FakeLauncher(None, missing=[], free=60 << 30)
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None)
+    _wait_state(manager, "ready")
+    other = SimpleNamespace(alive=True, busy=lambda: False)
+    owner = SimpleNamespace(
+        _closed=False, _thread=SimpleNamespace(is_alive=lambda: True)
+    )
+    # Registered well outside the displacement window.
+    manager_module._set_holder(
+        "node-1", other, "other-model", owner, since=time.monotonic() - 300.0
+    )
+    try:
+        manager._session.client.close()
+        _wait_state(manager, "offline", timeout=15)
+    finally:
+        manager.close()
+
+
+def test_the_node_lock_is_released_when_a_start_fails(tmp_path):
+    attached = []
+    fake = _FakeLauncher(None, missing=[], free=60 << 30)
+    fake.unreachable = True
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None)
+    try:
+        _wait_state(manager, "offline", timeout=15)
+        lock = manager_module._node_lock("node-1")
+        assert lock.acquire(blocking=False), "the failed start kept the node lock"
+        lock.release()
+    finally:
+        manager.close()
+
+
+def test_a_lock_on_one_mac_does_not_block_another(tmp_path):
+    attached = []
+    held = manager_module._node_lock("node-a")
+    held.acquire()
+    manager = None
+    try:
+        fake = _FakeLauncher(None, missing=[], free=60 << 30)
+        manager = _manager(fake, attached, tmp_path / "speeds.json")
+        manager.configure("node-b", None)
+        _wait_state(manager, "ready")
+    finally:
+        if held.locked():
+            held.release()
+        if manager is not None:
+            manager.close()

@@ -62,6 +62,9 @@ _STALL_S = 60.0
 # A second model waits this long for a busy holder, then takes the Mac anyway:
 # starving its helper forever is worse than one request falling back.
 _BUSY_MAX_DEFER_S = 600.0
+# A session death this soon after another model took the Mac is a displacement.
+# Later than that, a dropped connection is a blip and the helper retries.
+_REPLACED_WINDOW_S = 30.0
 _SPEEDS_LOCK = threading.Lock()
 
 
@@ -79,7 +82,14 @@ class _CancelledError(Exception):
 
 
 class _BusyHelper(Exception):
-    """Another model's request holds the helper; start again when it is free."""
+    """Another model's request holds the helper; start again when it is free.
+
+    ``reason`` is what the status shows; ``log`` is the fuller sentence.
+    """
+
+    def __init__(self, reason: str, log: str = "") -> None:
+        super().__init__(reason)
+        self.log = log or reason
 
 
 def transport_for(node_id: str) -> Any:
@@ -535,13 +545,28 @@ _PREPS_LOCK = threading.Lock()
 # The session that holds each helper Mac right now. A second model's start
 # waits for a holder that is running a request instead of displacing it —
 # a displace drops the request to this Mac mid-prefill.
-_HOLDERS: dict[str, tuple[Any, str, Any]] = {}
+_HOLDERS: dict[str, tuple[Any, str, Any, float]] = {}
 _HOLDERS_LOCK = threading.Lock()
 
 # One start at a time per helper Mac: two launches signal each other's
 # processes away, and one of them then connects to a process that is gone.
 _NODE_LOCKS: dict[str, threading.Lock] = {}
 _NODE_LOCKS_LOCK = threading.Lock()
+# Which model is mid-start on a Mac, and since when: the waiter names it and
+# its wait, so a stuck copy or an unanswered prompt is visible, not silent.
+_NODE_STARTS: dict[str, tuple[str, float]] = {}
+
+
+def _start_in_progress(node_id: str | None) -> str:
+    """The model that is starting a helper on *node_id*, with how long."""
+    if node_id is None:
+        return ""
+    with _NODE_LOCKS_LOCK:
+        entry = _NODE_STARTS.get(node_id)
+    if entry is None:
+        return ""
+    model, began = entry
+    return f"{model} has been starting a helper for {int(time.monotonic() - began)} s"
 
 
 def _node_lock(node_id: str | None) -> threading.Lock | None:
@@ -555,7 +580,11 @@ def _node_lock(node_id: str | None) -> threading.Lock | None:
 
 
 def _set_holder(
-    node_id: str | None, session: Any, model: str = "", owner: Any = None
+    node_id: str | None,
+    session: Any,
+    model: str = "",
+    owner: Any = None,
+    since: float | None = None,
 ) -> None:
     if node_id is None:
         return
@@ -563,7 +592,12 @@ def _set_holder(
         if session is None:
             _HOLDERS.pop(node_id, None)
         else:
-            _HOLDERS[node_id] = (session, model, owner)
+            _HOLDERS[node_id] = (
+                session,
+                model,
+                owner,
+                time.monotonic() if since is None else since,
+            )
 
 
 def _drop_holder(node_id: str | None, session: Any) -> None:
@@ -575,40 +609,43 @@ def _drop_holder(node_id: str | None, session: Any) -> None:
             _HOLDERS.pop(node_id, None)
 
 
-def _holder_model(node_id: str | None) -> str:
-    """The model of a live holder on *node_id*, busy or not.
+def _holder_details(node_id: str | None) -> tuple[str, bool, float]:
+    """(model, busy, age) of a live holder on *node_id*, or empty.
 
     A holder whose manager thread has died is no holder: nothing would ever
     poll it again, so waiting on it would mean waiting for a restart.
     """
     if node_id is None:
-        return ""
+        return "", False, 0.0
     with _HOLDERS_LOCK:
         entry = _HOLDERS.get(node_id)
     if entry is None:
-        return ""
-    session, model, owner = entry
+        return "", False, 0.0
+    session, model, owner, since = entry
     if not getattr(session, "alive", False):
-        return ""
+        return "", False, 0.0
     if owner is not None:
         thread = getattr(owner, "_thread", None)
         if getattr(owner, "_closed", False) or not (
             thread is not None and thread.is_alive()
         ):
-            return ""
-    return model or "another model"
+            return "", False, 0.0
+    return (
+        model or "another model",
+        bool(getattr(session, "busy", lambda: False)()),
+        max(0.0, time.monotonic() - since),
+    )
+
+
+def _holder_model(node_id: str | None) -> str:
+    """The model of a live holder on *node_id*, busy or not."""
+    return _holder_details(node_id)[0]
 
 
 def _busy_holder(node_id: str | None) -> str:
     """The model whose request is using *node_id*'s helper, if any."""
-    if not _holder_model(node_id):
-        return ""
-    with _HOLDERS_LOCK:
-        entry = _HOLDERS.get(node_id)
-    session = entry[0] if entry is not None else None
-    if session is not None and getattr(session, "busy", lambda: False)():
-        return entry[1] or "another model"
-    return ""
+    model, busy, _ = _holder_details(node_id)
+    return model if busy else ""
 
 
 def prepare(
@@ -884,12 +921,13 @@ class PrefillHelperManager:
                     logger.info("Prefill helper stopped: %s", why)
                     self._set("stopped", node_id=self.node_id, reason=why)
                 else:
-                    other = _holder_model(self.node_id)
-                    if other:
-                        # Another model's helper has the Mac: stand down and
-                        # leave it there. The polite path above says the same;
-                        # this covers the connection that died mid-signal,
-                        # which used to retry and take the Mac back.
+                    other, busy, age = _holder_details(self.node_id)
+                    if other and (busy or age <= _REPLACED_WINDOW_S):
+                        # Another model's helper has the Mac, and it is using
+                        # it or has just taken it: stand down and leave it.
+                        # The polite path above says the same; this covers the
+                        # connection that died mid-signal, which used to retry
+                        # and take the Mac back.
                         wanted = False
                         why = f"{name} is now helping {other}"
                         logger.info("Prefill helper stopped: %s", why)
@@ -904,11 +942,7 @@ class PrefillHelperManager:
             except _BusyHelper as error:
                 attempt = max(attempt, 1)
                 if self._status.get("state") != "waiting":
-                    logger.info(
-                        "Prefill helper deferred: another model is using the "
-                        "helper: %s",
-                        error,
-                    )
+                    logger.info("Prefill helper deferred: %s", getattr(error, "log", error))
                 self._set("waiting", node_id=self.node_id, reason=str(error))
             except _CancelledError as error:
                 self._set("stopped", node_id=self.node_id, reason=str(error))
@@ -957,11 +991,23 @@ class PrefillHelperManager:
     def _start(self) -> None:
         lock = _node_lock(self.node_id)
         if lock is not None and not lock.acquire(blocking=False):
-            raise _BusyHelper("another model is starting a helper on that Mac")
+            waiting = _start_in_progress(self.node_id)
+            raise _BusyHelper(
+                waiting or "another model is starting a helper on that Mac",
+                "another model is already starting a helper on that Mac",
+            )
+        if lock is not None:
+            with _NODE_LOCKS_LOCK:
+                _NODE_STARTS[self.node_id] = (
+                    Path(self.model_path).name,
+                    time.monotonic(),
+                )
         try:
             self._start_on_node()
         finally:
             if lock is not None:
+                with _NODE_LOCKS_LOCK:
+                    _NODE_STARTS.pop(self.node_id, None)
                 lock.release()
 
     def _start_on_node(self) -> None:
