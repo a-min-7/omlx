@@ -351,8 +351,12 @@ def remote_info(target: AgentTarget, *, host: dict | None = None) -> dict:
         # session's summed footprint comes back to it.
         reclaimable = sum(int(b) for b in held)
         free = max(0, ram - _OS_BYTES)
-        if ram and (free or reclaimable):
-            budgets = [free + reclaimable]
+        # helper_budget clamps an integrated helper's budget by total RAM - the
+        # reserve; with no total figure that clamp would go negative, so derive
+        # nothing rather than invent a budget that cannot be trusted.
+        total = int(info.get("ram") or 0)
+        if ram and total > _OS_BYTES and (free or reclaimable):
+            budgets = [min(free + reclaimable, total - _OS_BYTES)]
     names = [str(gpu.get("name") or "GPU") for gpu in gpus]
     device = names[0] if len(set(names)) == 1 and names else " + ".join(names)
     if len(names) > 1 and len(set(names)) == 1:
