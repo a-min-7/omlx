@@ -21,7 +21,11 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..exceptions import ModelBusyError, ModelNotFoundError
+from ..exceptions import (
+    HelperPrefillBusyError,
+    ModelBusyError,
+    ModelNotFoundError,
+)
 from .autoconfigure import (
     STRATEGIES,
     build_rdma_matrix,
@@ -2646,6 +2650,10 @@ async def _activate_and_report(
         # 409: the cluster is not in a state to start. Launching into a peer
         # that is not answering yields a collective that blocks forever.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HelperPrefillBusyError as exc:
+        # The load would take a shared prefill helper from a live request
+        # (#177). Same 507 shape as the inference path's load refusals.
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelBusyError as exc:
         raise HTTPException(
             status_code=409,
@@ -3105,6 +3113,8 @@ async def load_cluster_deployment(deployment_id: str):
             _request_id="omlx-internal-readiness",
         )
         status = engine.cluster_status()
+    except HelperPrefillBusyError as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelBusyError as exc:
         raise HTTPException(
             status_code=409,

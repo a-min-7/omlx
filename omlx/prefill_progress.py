@@ -13,6 +13,12 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+# A chunked prefill that runs on the Prefill Accelerator carries this prefix in
+# ``detail`` ("via <helper name>"). The load gate reads it to recognise a live
+# helper-backed prefill regardless of prompt size (#177); the scheduler writes
+# it through this constant so the two cannot drift apart.
+HELPER_DETAIL_PREFIX = "via "
+
 
 class PrefillProgressTracker:
     """Thread-safe tracker for per-request prefill progress.
@@ -118,12 +124,24 @@ class PrefillProgressTracker:
                 return True
             return self._last_activity_ts > float(since_ts)
 
-    def get_model_progress(self, model_id: str) -> List[Dict[str, Any]]:
-        """Return list of prefilling requests for a given model."""
+    def get_model_progress(
+        self, model_id: str, include_suffixed: bool = False
+    ) -> List[Dict[str, Any]]:
+        """Return list of prefilling requests for a given model.
+
+        ``include_suffixed`` also matches ``"<model_id>:<suffix>"`` entries:
+        BatchedEngine appends its K2/ANE signature to the scheduler's
+        model name, so such a model's entries would otherwise be invisible
+        to a reader keyed by the pool id.
+        """
+        prefix = model_id + ":"
         with self._lock:
             results = []
             for rid, entry in self._progress.items():
-                if entry["model_id"] != model_id:
+                entry_model = entry["model_id"]
+                if entry_model != model_id and not (
+                    include_suffixed and entry_model.startswith(prefix)
+                ):
                     continue
                 elapsed = time.monotonic() - entry["start_time"]
                 speed = entry.get("speed", 0.0)
@@ -138,6 +156,10 @@ class PrefillProgressTracker:
                     "elapsed": round(elapsed, 1),
                     "phase": entry.get("phase", "prefill"),
                     "detail": entry.get("detail"),
+                    # Monotonic time of the last chunk. A caller that trusts a
+                    # live entry can bound its age: an entry that escaped
+                    # removal would otherwise read as live forever (#177).
+                    "last_time": entry.get("last_time"),
                 }
                 for key in (
                     "scored_tokens",

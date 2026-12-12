@@ -63,6 +63,7 @@ from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
+    HelperPrefillBusyError,
     InsufficientMemoryError,
     ModelBusyError,
     ModelLoadingError,
@@ -103,6 +104,7 @@ from .patches.qwen35_yarn import yarn_factor
 from .prefill_helper.adapters import adapter_for_model as prefill_stage_adapter
 from .prefill_helper.lending import lending_note
 from .prefill_helper.manager import prepare as prepare_prefill_helper
+from .prefill_progress import HELPER_DETAIL_PREFIX, get_prefill_tracker
 from .scheduler import SchedulerConfig
 from .settings import get_settings as get_global_settings
 from .specprefill.draft import attach_specprefill_draft
@@ -147,6 +149,13 @@ def _touch_gpu() -> None:
 # Stop keep-warm ticks after this long without requests, so an idle laptop
 # with a resident model still lets the GPU reach its idle power state.
 _GPU_KEEP_WARM_IDLE_WINDOW_S = 300.0
+
+# How old a prefill-tracker entry may be and still count as a live
+# helper-backed prefill for the load gate (#177). A running prefill updates
+# every chunk, and a paused one is covered by the helper manager's open-job
+# count, so this window only decides how long a *leaked* entry (one that
+# escaped removal) may refuse loads: bounded, not permanent.
+_HELPER_PREFILL_TRACKER_FRESH_S = 300.0
 
 # Claude Desktop tier alias slots. When ``ClaudeCodeSettings.desktop_enabled``
 # is set, oMLX exposes these slot IDs as derived (non-persisted) model IDs
@@ -2617,6 +2626,153 @@ class EnginePool:
                 logger.debug("external process memory read failed", exc_info=True)
         return total
 
+    def _prefill_helper_node(self, model_id: str) -> str | None:
+        """The Prefill Accelerator node this model is armed to, or None."""
+        manager = self._settings_manager
+        getter = (
+            getattr(manager, "get_settings", None) if manager is not None else None
+        )
+        if not callable(getter):
+            return None
+        try:
+            settings = getter(model_id)
+        except Exception:  # noqa: BLE001 - a settings read must not block a load
+            logger.debug("prefill helper node read failed for %s", model_id)
+            return None
+        return getattr(settings, "prefill_helper_node_id", None) or None
+
+    def _serving_helper_node(self, entry: Any, model_id: str) -> str | None:
+        """The node a loaded model's helper is armed to right now.
+
+        The manager's own node wins over the settings: it is the session that
+        can actually be displaced. Falls back to the settings for a model
+        whose helper has not been started. Only a string counts — a mock or a
+        future non-string node id must not silently mismatch the settings' id.
+        """
+        manager = getattr(entry.engine, "prefill_helper", None)
+        node = getattr(manager, "node_id", None) if manager is not None else None
+        if isinstance(node, str) and node:
+            return node
+        return self._prefill_helper_node(model_id)
+
+    def _loaded_helper_jobs(self, entry: Any) -> int | None:
+        """Open helper jobs for a loaded model, or None when it cannot be read.
+
+        Fail-closed on purpose: None means "an armed helper whose job state is
+        unknown", which the gate treats as busy. The first-chunk window is the
+        one place the job count is the only signal, and a silent zero there is
+        a silent steal (#177).
+        """
+        manager = getattr(entry.engine, "prefill_helper", None)
+        if manager is None:
+            # Not armed to a node: it cannot be serving a helper prefill.
+            return 0
+        counter = getattr(manager, "live_jobs", None)
+        if not callable(counter):
+            return None
+        try:
+            jobs = counter()
+            return 0 if jobs is None else int(jobs)
+        except Exception:  # noqa: BLE001 - unknown is a refusal, not a sweep
+            # Covers a raising read and a non-int count alike: the contract
+            # is "cannot be read -> None", in every failure shape.
+            logger.warning(
+                "Helper job count unreadable; treating the node as busy",
+                exc_info=True,
+            )
+            return None
+
+    def _live_helper_prefill_on_node(
+        self, node_id: str, exclude_model_id: str
+    ) -> tuple[str, dict] | None:
+        """A loaded model's live helper-backed prefill on *node_id*, if any.
+
+        Two signals, because either alone leaves a hole:
+
+        - the model's helper manager has jobs open. The job is submitted
+          before the first chunk returns, so this covers the first-chunk
+          window the tracker cannot see;
+        - the prefill tracker, whose helper-backed entries carry
+          ``detail`` = ``"via <helper>"`` and cover the whole run, including
+          a pause B1 holds.
+
+        Any prompt size counts: a 46k prefill is as displaceable as a 200k
+        one (measured 2026-12-12, #177).
+        """
+        tracker = get_prefill_tracker()
+        now = time.monotonic()
+        for other_id, other in list(self._entries.items()):
+            if other_id == exclude_model_id or other.engine is None:
+                continue
+            if self._serving_helper_node(other, other_id) != node_id:
+                continue
+            for live in tracker.get_model_progress(other_id, include_suffixed=True):
+                detail = str(live.get("detail") or "")
+                if not detail.startswith(HELPER_DETAIL_PREFIX):
+                    continue
+                # An entry that escaped removal must not refuse every load
+                # until the process restarts: bound its age. A real prefill
+                # updates at every chunk, and a pause is covered by the open
+                # job, so a generous window costs nothing.
+                last = live.get("last_time")
+                if isinstance(last, (int, float)) and (
+                    now - last > _HELPER_PREFILL_TRACKER_FRESH_S
+                ):
+                    continue
+                return other_id, live
+            jobs = self._loaded_helper_jobs(other)
+            if jobs is None:
+                return other_id, {
+                    "request_id": None,
+                    "prompt_tokens": None,
+                    "jobs": None,
+                    "jobs_unknown": True,
+                }
+            if jobs:
+                return other_id, {
+                    "request_id": None,
+                    "prompt_tokens": None,
+                    "jobs": jobs,
+                }
+        return None
+
+    def _raise_if_load_would_steal_helper(self, model_id: str) -> None:
+        """Refuse a caller-requested load that would take a shared helper node.
+
+        Two models armed to the same helper node share one accelerator
+        session. An admitted load of the second makes the helper announce it
+        is "now helping another model" and the live request drops to this Mac
+        mid-prefill — silently, before this gate (#177). The refusal is typed
+        and mapped to HTTP 507 like the admission path, with a retry hint: the
+        live prefill keeps the helper and completes, and the retry is
+        admitted once it has.
+        """
+        node_id = self._prefill_helper_node(model_id)
+        if not node_id:
+            return
+        busy = self._live_helper_prefill_on_node(node_id, model_id)
+        if busy is None:
+            return
+        serving_model, live = busy
+        logger.warning(
+            "Refusing the caller-requested load of %s: helper node %s is "
+            "serving %s's live prefill (request %s, %s tokens); the load "
+            "would drop it to this Mac mid-prefill",
+            model_id,
+            node_id,
+            serving_model,
+            live.get("request_id"),
+            live.get("prompt_tokens"),
+        )
+        raise HelperPrefillBusyError(
+            model_id=model_id,
+            node_id=node_id,
+            serving_model=serving_model,
+            request_id=live.get("request_id"),
+            prompt_tokens=live.get("prompt_tokens"),
+            state_unknown=bool(live.get("jobs_unknown")),
+        )
+
     def _start_prefill_helper_early(self, entry: Any, settings: Any) -> bool:
         """Start the chosen Prefill Accelerator while this Mac loads the model."""
         node_id = getattr(settings, "prefill_helper_node_id", None)
@@ -2932,6 +3088,7 @@ class EnginePool:
         force_lm: bool = False,
         _lease: bool = False,
         runtime_settings: object | None = None,
+        _internal_warmup: bool = False,
     ) -> (
         BaseEngine
         | EmbeddingEngine
@@ -2958,6 +3115,17 @@ class EnginePool:
                 load. When its engine-construction signature differs from the
                 currently loaded engine, the old engine is unloaded and the new
                 variant is loaded without mutating persisted model settings.
+            _internal_warmup: True only for the startup pinned-model preload.
+                Every other load is gated by default: one of a model armed to
+                a helper node that is serving another model's live
+                helper-backed prefill is refused with HelperPrefillBusyError
+                instead of displacing the request (#177). Gating by default
+                means a future load path cannot fail open by forgetting a flag.
+                One path deliberately stays outside: the settings-change
+                auto-reload of a pinned model (admin ``apply_settings``) calls
+                ``_load_engine`` directly to bring back the model the admin
+                just changed. That is the only such caller; it is an admin
+                action, not a general bypass.
 
         Returns:
             The loaded engine (BaseEngine for LLM, EmbeddingEngine for embeddings)
@@ -2967,6 +3135,7 @@ class EnginePool:
             ModelTooLargeError: If model exceeds memory limit
             InsufficientMemoryError: If can't free enough memory (all pinned)
             ModelLoadingError: If model is already being loaded
+            HelperPrefillBusyError: If the load would steal a shared prefill helper
         """
         entry = self._entries.get(model_id)
         if force_lm and entry is not None and not self._has_mlx_lm_path(entry):
@@ -3068,6 +3237,14 @@ class EnginePool:
 
             self._raise_if_model_path_missing_locked(model_id, entry)
             self._raise_if_load_failed(model_id, entry)
+
+            # A load must not steal a shared helper node from a live
+            # helper-backed prefill (#177). Gated by default so a new caller
+            # path cannot fail open; only the startup pinned-model preload
+            # opts out. Checked before any eviction: the refusal leaves the
+            # serving model and its request exactly as they were.
+            if not _internal_warmup:
+                self._raise_if_load_would_steal_helper(model_id)
 
             # Pre-load admission against the memory ceiling from the
             # process memory enforcer (min of static and dynamic). Try
@@ -5138,7 +5315,7 @@ class EnginePool:
         for model_id in pinned_models:
             try:
                 logger.info(f"Preloading pinned model: {model_id}")
-                await self.get_engine(model_id)
+                await self.get_engine(model_id, _internal_warmup=True)
             except Exception as e:
                 logger.error(f"Failed to preload pinned model {model_id}: {e}")
 

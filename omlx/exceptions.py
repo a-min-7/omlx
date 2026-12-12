@@ -564,6 +564,58 @@ class ModelUnavailableError(EnginePoolError):
         super().__init__(message or f"Model '{model_id}' is unavailable")
 
 
+class HelperPrefillBusyError(EnginePoolError):
+    """Raised when a caller-requested load would steal a shared helper node.
+
+    Two models can be armed to the same Prefill Accelerator node. Loading one
+    of them while the other is serving a helper-backed prefill displaces the
+    live request: the helper reports "now helping another model" and the
+    request drops to this Mac mid-prefill (measured 2026-12-12: a 46,300-token
+    Qwen4 prefill dropped 7 s after an admitted Qwen3.6 load on node
+    aaaaaaaa). The refusal is typed so the caller can retry, not a silent
+    steal; it maps to HTTP 507 like the admission path's refusals.
+    """
+
+    def __init__(
+        self,
+        model_id: str,
+        node_id: str,
+        serving_model: str,
+        request_id: Optional[str] = None,
+        prompt_tokens: Optional[int] = None,
+        state_unknown: bool = False,
+        message: Optional[str] = None,
+    ):
+        self.model_id = model_id
+        self.node_id = node_id
+        self.serving_model = serving_model
+        self.request_id = request_id
+        self.prompt_tokens = prompt_tokens
+        self.state_unknown = state_unknown
+        if state_unknown:
+            detail = (
+                f"Cannot load {model_id}: {serving_model} is armed to helper "
+                f"node {node_id} and its live prefill state could not be "
+                "read. Refusing rather than risk dropping a running request "
+                "on that node. Retry shortly, or stop the serving model's "
+                "helper session first."
+            )
+        else:
+            detail = (
+                f"Cannot load {model_id}: helper node {node_id} is serving "
+                f"{serving_model}'s live prefill"
+                + (
+                    f" ({prompt_tokens} tokens, request {request_id})"
+                    if prompt_tokens is not None
+                    else ""
+                )
+                + ". Loading another model on that node would drop the "
+                "request's accelerator mid-prefill. Retry after the prefill "
+                "finishes, or stop the serving model's helper session first."
+            )
+        super().__init__(message or detail)
+
+
 class ModelBusyError(EnginePoolError):
     """Raised when an operation would unload a model that is currently in use."""
 

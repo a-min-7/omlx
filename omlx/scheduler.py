@@ -103,7 +103,7 @@ from .prefill_boundaries import (
 from .prefill_helper.adapter import Capture
 from .prefill_helper.client import HelperError
 from .prefill_helper.session import MIN_TOKENS, HelperPrefill, PrefillHelperSession
-from .prefill_progress import get_prefill_tracker
+from .prefill_progress import HELPER_DETAIL_PREFIX, get_prefill_tracker
 from .prefill_transient_tracker import PrefillTransientTracker
 from .request import (
     Request,
@@ -9329,7 +9329,9 @@ class Scheduler:
                 if self.config.model_name
                 else ""
             ),
-            detail=f"via {helper_name}" if helper_name else None,
+            detail=(
+                HELPER_DETAIL_PREFIX + helper_name if helper_name else None
+            ),
             extra={
                 "prompt_tokens": getattr(state.request, "num_prompt_tokens", 0),
                 "cached_tokens": getattr(state.request, "cached_tokens", 0),

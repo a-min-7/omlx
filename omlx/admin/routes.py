@@ -65,6 +65,7 @@ from ..engine.transformers_engine import (
     transformers_engine_problem,
 )
 from ..exceptions import (
+    HelperPrefillBusyError,
     InsufficientMemoryError,
     ModelBusyError,
     ModelLoadingError,
@@ -3062,6 +3063,10 @@ async def load_model(
     except (ModelTooLargeError, InsufficientMemoryError) as e:
         # Both mean "cannot fit": too large for the ceiling, or no room even
         # after eviction. Same mapping as the inference path in server.py.
+        raise HTTPException(status_code=507, detail=str(e))
+    except HelperPrefillBusyError as e:
+        # The load would take a shared helper node from a live prefill (#177);
+        # same 507 shape as the admission refusals, with a retry hint.
         raise HTTPException(status_code=507, detail=str(e))
     except (ModelUnavailableError, ModelLoadingError, ModelBusyError) as e:
         raise HTTPException(status_code=409, detail=str(e))

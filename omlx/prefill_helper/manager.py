@@ -881,6 +881,25 @@ class PrefillHelperManager:
         self._commands.put(("close",))
         self._thread.join(timeout=30)
 
+    def live_jobs(self) -> int:
+        """Helper jobs open right now, i.e. prefills running on the accelerator.
+
+        Counts a request from the moment its job is submitted, before the first
+        chunk returns — earlier than the prefill tracker sees it. The load gate
+        (#177) reads this beside the tracker so a load cannot slip into the
+        first-chunk window and steal the node.
+
+        The session reference is taken under the manager lock: reading it bare
+        can return None in the middle of a swap, and a mistaken zero there is
+        exactly the moment the gate must not fail open. A manager that cannot
+        answer raises; the gate treats an unknown count as busy.
+        """
+        with self._lock:
+            session = self._session
+        if session is None or not session.alive:
+            return 0
+        return session.client.job_count()
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             status = _with_time_left(dict(self._status))

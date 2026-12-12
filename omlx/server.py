@@ -236,6 +236,7 @@ from .engine_pool import (
 )
 from .exceptions import (
     EnginePoolError,
+    HelperPrefillBusyError,
     InsufficientMemoryError,
     InvalidRequestError,
     ModelBusyError,
@@ -1641,6 +1642,8 @@ async def get_engine(
         )
         raise HTTPException(status_code=404, detail=detail)
     except ModelTooLargeError as e:
+        raise HTTPException(status_code=507, detail=str(e))
+    except HelperPrefillBusyError as e:
         raise HTTPException(status_code=507, detail=str(e))
     except InsufficientMemoryError as e:
         raise HTTPException(status_code=507, detail=str(e))
@@ -4240,6 +4243,8 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
     except ModelNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except ModelTooLargeError as e:
+        raise HTTPException(status_code=507, detail=str(e)) from e
+    except HelperPrefillBusyError as e:
         raise HTTPException(status_code=507, detail=str(e)) from e
     except InsufficientMemoryError as e:
         raise HTTPException(status_code=507, detail=str(e)) from e

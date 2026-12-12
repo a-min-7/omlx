@@ -52,7 +52,11 @@ from ..engine.vlm import (
     realtime_voice_instructions,
     realtime_voice_names,
 )
-from ..exceptions import InvalidRequestError, ModelNotFoundError
+from ..exceptions import (
+    HelperPrefillBusyError,
+    InvalidRequestError,
+    ModelNotFoundError,
+)
 from ..server_metrics import get_server_metrics
 from ..utils import gpu_power, macos_say
 from .audio_models import AudioSpeechRequest, AudioTranscriptionResponse
@@ -577,6 +581,10 @@ async def create_transcription(
             status_code=404,
             detail=f"Model '{resolved_model}' not found. Available: {avail}",
         ) from exc
+    except HelperPrefillBusyError as exc:
+        # A load that would take a shared prefill helper (#177): 507 with the
+        # retry hint, not a generic 500.
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -1657,6 +1665,10 @@ async def create_speech(request: AudioSpeechRequest):
             status_code=404,
             detail=f"Model '{resolved_model}' not found. Available: {avail}",
         ) from exc
+    except HelperPrefillBusyError as exc:
+        # A load that would take a shared prefill helper (#177): 507 with the
+        # retry hint, not a generic 500.
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -1758,6 +1770,10 @@ async def process_audio(
             status_code=404,
             detail=f"Model '{resolved_model}' not found. Available: {avail}",
         ) from exc
+    except HelperPrefillBusyError as exc:
+        # A load that would take a shared prefill helper (#177): 507 with the
+        # retry hint, not a generic 500.
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

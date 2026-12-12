@@ -17,6 +17,7 @@ import omlx.server  # noqa: F401 — ensure server module is imported first
 from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import (
     EnginePoolError,
+    HelperPrefillBusyError,
     InsufficientMemoryError,
     ModelBusyError,
     ModelLoadingError,
@@ -57,6 +58,14 @@ def _load(pool):
         # ModelTooLargeError the same way).
         (ModelTooLargeError("m", 100 << 30, 50 << 30, binding="final"), 507),
         (InsufficientMemoryError(100 << 30, 50 << 30, "need 100, have 50"), 507),
+        # A load that would steal a shared prefill helper is refused with the
+        # same 507 shape and a retry hint (#177).
+        (
+            HelperPrefillBusyError(
+                "m", "aaaaaaaa", "other", request_id="r", prompt_tokens=46300
+            ),
+            507,
+        ),
         (ModelUnavailableError("m"), 409),
         (ModelLoadingError("m"), 409),
         (ModelBusyError("m", "unload"), 409),

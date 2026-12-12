@@ -3305,3 +3305,22 @@ def test_a_lock_on_one_mac_does_not_block_another(tmp_path):
             held.release()
         if manager is not None:
             manager.close()
+
+
+def test_live_jobs_counts_the_session_jobs_and_reads_zero_without_one(tmp_path):
+    """The load gate's first-chunk signal (#177): the manager answers with the
+    session's open jobs, under the lock, and 0 when there is no live session."""
+    attached = []
+    fake = _FakeLauncher(None, missing=[], free=60 << 30)
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    try:
+        assert manager.live_jobs() == 0
+        client = SimpleNamespace(job_count=lambda: 3)
+        manager._session = SimpleNamespace(alive=True, client=client)
+        assert manager.live_jobs() == 3
+        manager._session = SimpleNamespace(alive=False, client=client)
+        assert manager.live_jobs() == 0
+    finally:
+        # Leave no fake session for the worker to tear down.
+        manager._session = None
+        manager.close()
