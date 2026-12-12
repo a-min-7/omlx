@@ -61,6 +61,7 @@ from .engine.transformers_llm import TransformersLLMEngine
 from .engine.tts import TTSEngine
 from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
+from .concurrency_stats import ConcurrencyStats
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
     HelperPrefillBusyError,
@@ -489,6 +490,7 @@ class EnginePool:
         self._get_admission_soft_target: object | None = None  # Set by server
         self._get_residency_ceiling: object | None = None  # Set by server
         self._settings_manager: object | None = None  # Set by server
+        self.concurrency = ConcurrencyStats()
         self._cluster_registry: ClusterRegistry | None = None  # Set by server
         self._suppress_ttl: bool = False  # Suppress TTL during benchmarks
         self.single_model_mode = False
@@ -3080,6 +3082,7 @@ class EnginePool:
         entry.last_access = time.time()
         if lease:
             entry.in_use += 1
+            self.concurrency.acquired(entry.model_id, entry.in_use)
         return entry.engine
 
     async def get_engine(
@@ -3233,6 +3236,7 @@ class EnginePool:
                     entry.last_access = time.time()
                     if _lease:
                         entry.in_use += 1
+                        self.concurrency.acquired(model_id, entry.in_use)
                     return entry.engine
 
             self._raise_if_model_path_missing_locked(model_id, entry)
@@ -3484,6 +3488,7 @@ class EnginePool:
             self._validate_llm_engine_ready(model_id, loaded.engine)
             if _lease:
                 loaded.in_use += 1
+                self.concurrency.acquired(model_id, loaded.in_use)
             return loaded.engine
 
     async def _release_engine_lease(self, model_id: str) -> None:
@@ -3493,12 +3498,14 @@ class EnginePool:
             if entry.in_use > 0:
                 entry.in_use -= 1
                 entry.last_access = time.time()
+                self.concurrency.released(model_id)
             return
         async with self._lock:
             e = self._entries.get(model_id)
             if e is not None and e.in_use > 0:
                 e.in_use -= 1
                 e.last_access = time.time()
+                self.concurrency.released(model_id)
             await self._unload_pending_if_idle_locked(model_id)
 
     def _finish_lease_release_task(self, task: asyncio.Task[None]) -> None:
@@ -5301,6 +5308,19 @@ class EnginePool:
                 entry.runtime_estimated_size = None
                 entry.runtime_settle_size = None
             self._wake_process_memory_enforcer()
+
+    def concurrency_stats(self) -> dict:
+        """/health's ``concurrency`` block (#178): per-model in-flight, peak and
+        served counts. ``in_flight`` is the live lease count, so it can
+        momentarily exceed ``peak_in_flight`` (the peak advances only at
+        acquisitions, and the SpecPrefill draft attach holds without one).
+        ``requests_served`` counts every lease released, failures included."""
+        entries = list(self._entries.items())
+        in_flight = {model_id: entry.in_use for model_id, entry in entries}
+        loaded = [
+            model_id for model_id, entry in entries if entry.engine is not None
+        ]
+        return self.concurrency.snapshot(in_flight, loaded)
 
     async def preload_pinned_models(self) -> None:
         """

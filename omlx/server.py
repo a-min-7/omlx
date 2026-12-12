@@ -3560,6 +3560,16 @@ async def health(response: Response):
             "current_model_memory": _server_state.engine_pool.current_model_memory,
         }
 
+    concurrency = None
+    if _server_state.engine_pool is not None:
+        try:
+            # Per-model in-flight / peak / served counts for CCR's admission
+            # sizing (#178). Alive counts only; the counters cannot fail a
+            # health check.
+            concurrency = _server_state.engine_pool.concurrency_stats()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Health concurrency stats unavailable: %s", exc)
+
     loading = not _server_state.pinned_preload_complete
     if loading:
         response.status_code = 503
@@ -3567,6 +3577,7 @@ async def health(response: Response):
         "status": "loading" if loading else "healthy",
         "default_model": _server_state.default_model,
         "engine_pool": pool_status,
+        "concurrency": concurrency,
         "mcp": mcp_info,
         "pid": os.getpid(),
     }

@@ -1590,6 +1590,55 @@ class TestHealthPreloadReadiness:
             server_mod._server_state.pinned_preload_complete = old
 
 
+class TestHealthConcurrencyBlock:
+    """The /health concurrency block is additive and unauthenticated (#178)."""
+
+    @pytest.mark.asyncio
+    async def test_health_carries_the_concurrency_block(self):
+        from fastapi import Response
+
+        from omlx import server as server_mod
+
+        pool = MagicMock()
+        pool.concurrency_stats.return_value = {
+            "since": 1797090000,
+            "models": {
+                "m": {"in_flight": 2, "peak_in_flight": 2, "requests_served": 0}
+            },
+        }
+        old_pool = server_mod._server_state.engine_pool
+        try:
+            server_mod._server_state.engine_pool = pool
+            body = await server_mod.health(Response())
+            assert body["concurrency"] == pool.concurrency_stats.return_value
+            # Still unauthenticated: no dependency was added to the route.
+            route = next(
+                r
+                for r in server_mod.app.routes
+                if getattr(r, "path", None) == "/health"
+            )
+            assert route.dependant.dependencies == []
+        finally:
+            server_mod._server_state.engine_pool = old_pool
+
+    @pytest.mark.asyncio
+    async def test_a_broken_counter_cannot_fail_the_health_check(self):
+        from fastapi import Response
+
+        from omlx import server as server_mod
+
+        pool = MagicMock()
+        pool.concurrency_stats.side_effect = RuntimeError("boom")
+        old_pool = server_mod._server_state.engine_pool
+        try:
+            server_mod._server_state.engine_pool = pool
+            body = await server_mod.health(Response())
+            assert body["status"] == "healthy"
+            assert body["concurrency"] is None
+        finally:
+            server_mod._server_state.engine_pool = old_pool
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     "model_type, template_default, kwargs, forced, expected",
