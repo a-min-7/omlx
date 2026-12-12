@@ -881,6 +881,17 @@ class PrefillHelperManager:
         self._commands.put(("close",))
         self._thread.join(timeout=30)
 
+    def session_alive(self) -> bool:
+        """True while the helper session held here is actually connected.
+
+        #79/#151: the manager's self-reported ``state`` can say ready/working
+        while the session is gone. A watchdog asking "is the helper running"
+        needs this fact, not that one.
+        """
+        with self._lock:
+            session = self._session
+        return bool(session is not None and session.alive)
+
     def live_jobs(self) -> int:
         """Helper jobs open right now, i.e. prefills running on the accelerator.
 

@@ -2775,6 +2775,49 @@ class EnginePool:
             state_unknown=bool(live.get("jobs_unknown")),
         )
 
+    def _log_arming(self, model_id: str) -> None:
+        """Say whether this model load is armed, once, with the settings file (#79).
+
+        A lost arming used to be silent: the model simply ran here. The
+        message names the settings file and its mtime so a restore is
+        attributable; "no layers" with a node is Auto, and layers without a
+        node is named as the misconfiguration it is.
+        """
+        manager = self._settings_manager
+        reader = getattr(manager, "arming_state", None)
+        if not callable(reader):
+            return
+        try:
+            state = reader(model_id)
+        except Exception:  # noqa: BLE001 - a log line must not fail a load
+            logger.debug("arming state read failed for %s", model_id, exc_info=True)
+            return
+        stamp = state.get("file_mtime")
+        if isinstance(stamp, int):
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp))
+        where = "(%s, file mtime %s; intent at load, the accel rows report " \
+            "the runtime)" % (state.get("settings_path"), stamp)
+        if state.get("misconfigured"):
+            logger.warning(
+                "prefill helper: MISCONFIGURED %s for %s; the model runs "
+                "host-only %s",
+                state["misconfigured"],
+                model_id,
+                where,
+            )
+        elif state.get("armed"):
+            logger.info(
+                "prefill helper: armed node=%s layers=%s for %s %s",
+                state.get("node_id"),
+                state.get("layers"),
+                model_id,
+                where,
+            )
+        else:
+            logger.info(
+                "prefill helper: not armed for %s %s", model_id, where
+            )
+
     def _start_prefill_helper_early(self, entry: Any, settings: Any) -> bool:
         """Start the chosen Prefill Accelerator while this Mac loads the model."""
         node_id = getattr(settings, "prefill_helper_node_id", None)
@@ -4876,6 +4919,7 @@ class EnginePool:
 
             if isinstance(engine, SplashEngine):
                 self._starting_external[model_id] = engine
+            self._log_arming(model_id)
             early_helper = hasattr(
                 type(engine), "prefill_helper"
             ) and self._start_prefill_helper_early(entry, model_settings)
@@ -5308,6 +5352,36 @@ class EnginePool:
                 entry.runtime_estimated_size = None
                 entry.runtime_settle_size = None
             self._wake_process_memory_enforcer()
+
+    def arming_report(self, model_id: str) -> dict | None:
+        """The admin view of one model's arming (#79): intent and runtime.
+
+        ``arming`` is the persisted setting; ``agrees`` compares the engine's
+        helper manager node with it, because the two can diverge -- the
+        manager only follows a settings save when the model is reloaded or
+        the save applies in place.
+        """
+        manager = self._settings_manager
+        reader = getattr(manager, "arming_state", None)
+        if not callable(reader):
+            return None
+        try:
+            state = dict(reader(model_id))
+        except Exception:  # noqa: BLE001 - a status read must not fail a request
+            logger.debug("arming state read failed for %s", model_id, exc_info=True)
+            return None
+        entry = self._entries.get(model_id)
+        helper = getattr(entry.engine, "prefill_helper", None) if entry else None
+        live_node = getattr(helper, "node_id", None) if helper is not None else None
+        state["manager_node_id"] = (
+            live_node if isinstance(live_node, str) and live_node else None
+        )
+        # None, not False, when there is no manager: an unloaded model has no
+        # runtime to agree with, and reporting disagreement would cry wolf.
+        state["agrees"] = (
+            None if helper is None else state["manager_node_id"] == state.get("node_id")
+        )
+        return state
 
     def concurrency_stats(self) -> dict:
         """/health's ``concurrency`` block (#178): per-model in-flight, peak and

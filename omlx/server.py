@@ -3560,6 +3560,50 @@ async def health(response: Response):
             "current_model_memory": _server_state.engine_pool.current_model_memory,
         }
 
+    armed_models = None
+    running_models = None
+    if _server_state.engine_pool is not None:
+        # #79: the arming (settings intent) and the helper's runtime state, per
+        # loaded model, both from memory -- /health stays keyless and cheap and
+        # does not stat the settings file. Distinct keys because "arming lost"
+        # and "helper stopped" are different failures, and a monitor must be
+        # able to tell them apart.
+        try:
+            settings_manager = _server_state.settings_manager
+            reader = getattr(settings_manager, "arming_state", None)
+            if not callable(reader):
+                # No reader is not "nothing is armed": the one message a
+                # monitor must never be handed by accident.
+                raise RuntimeError("settings manager has no arming_state")
+            armed_models = {}
+            running_models = {}
+            for model_id in _server_state.engine_pool.get_loaded_model_ids():
+                state = reader(model_id, stat_file=False)
+                armed_models[model_id] = bool(state.get("armed"))
+                entry = _server_state.engine_pool.get_entry(model_id)
+                helper = (
+                    getattr(entry.engine, "prefill_helper", None)
+                    if entry is not None
+                    else None
+                )
+                if helper is not None:
+                    # #151: the manager's state string can say ready/working
+                    # while the session is gone, so a watchdog gets the live
+                    # facts instead: is the session connected, and how many
+                    # jobs are open.
+                    try:
+                        running_models[model_id] = {
+                            "session_alive": bool(helper.session_alive()),
+                            "jobs": int(helper.live_jobs() or 0),
+                        }
+                    except Exception:  # noqa: BLE001
+                        running_models[model_id] = None
+                else:
+                    running_models[model_id] = None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Health arming state unavailable: %s", exc)
+            armed_models = running_models = None
+
     concurrency = None
     if _server_state.engine_pool is not None:
         try:
@@ -3578,6 +3622,8 @@ async def health(response: Response):
         "default_model": _server_state.default_model,
         "engine_pool": pool_status,
         "concurrency": concurrency,
+        "prefill_helper_armed": armed_models,
+        "prefill_helper_running": running_models,
         "mcp": mcp_info,
         "pid": os.getpid(),
     }

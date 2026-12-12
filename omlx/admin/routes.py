@@ -2835,6 +2835,15 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             )
             is not None,
             "prefill_helper": _prefill_helper_status(model_id),
+            # #79: the persisted intent beside the runtime state, because the
+            # two can disagree (a lost arming is otherwise silent). Guarded by
+            # callable so a partially wired pool (or a test double) degrades to
+            # null instead of failing the model list.
+            "prefill_helper_arming": (
+                _get_engine_pool().arming_report(model_id)
+                if callable(getattr(_get_engine_pool(), "arming_report", None))
+                else None
+            ),
         }
 
         model_data.update(_model_options(model_data, settings))
@@ -3166,6 +3175,79 @@ def _release_unused_helper(
     asyncio.get_running_loop().run_in_executor(None, release_prefill_helper, node_id)
 
 
+def _silent_null(
+    sent: set[str], supported: bool, requested: str | None, prior: str | None
+) -> str | None:
+    """Why a save would drop an arming without the operator asking (#79).
+
+    The node field is in the body, the caller asked for a node, the model's
+    stage adapter does not serve the helper -- and there *was* an arming to
+    lose. Returns the reason, or None for any save that means what it says: a
+    deliberate unarm sends no node, and a no-op on a never-armed model drops
+    nothing (the transition line would say so anyway).
+    """
+    if "prefill_helper_node_id" in sent and not supported and requested and prior:
+        return "the model's stage adapter does not serve the helper"
+    return None
+
+
+def _log_arming_save(
+    model_id: str,
+    before: tuple[str | None, int | None],
+    after,
+    settings_manager: ModelSettingsManager,
+    *,
+    silent_null: bool = False,
+    silent_null_reason: str | None = None,
+) -> None:
+    """Log a change to a model's Prefill Accelerator arming (#79).
+
+    A settings save applies in place, without a reload, so the load-time
+    line never fires for it -- and a save that includes the node field on a
+    model whose stage adapter does not serve the helper clears the node with
+    no word at all. Both are logged here; an unchanged save logs nothing.
+    """
+    node_after = after.prefill_helper_node_id or None
+    layers_after = after.prefill_helper_layers
+    settings_name = getattr(
+        getattr(settings_manager, "settings_file", None), "name", None
+    ) or "model_settings.json"
+    if silent_null:
+        logger.warning(
+            "arming dropped for %s: %s lost its helper (node %s -> none; "
+            "%s, file mtime %s)",
+            model_id,
+            silent_null_reason or "the save cleared it",
+            before[0],
+            settings_name,
+            _settings_file_mtime(settings_manager),
+        )
+        return
+    if (node_after, layers_after) == before:
+        return
+    logger.info(
+        "prefill helper: arming changed by settings save for %s: node %s -> %s, "
+        "layers %s -> %s (%s, file mtime %s)",
+        model_id,
+        before[0] or "none",
+        node_after or "none",
+        before[1] if before[1] is not None else "auto",
+        layers_after if layers_after is not None else ("auto" if node_after else "none"),
+        settings_name,
+        _settings_file_mtime(settings_manager),
+    )
+
+
+def _settings_file_mtime(settings_manager: ModelSettingsManager) -> str:
+    path = getattr(settings_manager, "settings_file", None)
+    if path is None:
+        return "unknown"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(path.stat().st_mtime))
+    except OSError:
+        return "missing"
+
+
 @router.put("/api/models/{model_id}/settings")
 async def update_model_settings(
     model_id: str,
@@ -3202,6 +3284,13 @@ async def update_model_settings(
 
     # Get current settings
     current_settings = settings_manager.get_settings(model_id)
+    # #79: the arming before this save, so the transition can be logged and a
+    # silent drop named. get_settings returns a copy, so this stays the old
+    # values while current_settings is mutated below.
+    arming_before = (
+        current_settings.prefill_helper_node_id or None,
+        current_settings.prefill_helper_layers,
+    )
 
     # Apply updates — use model_fields_set to distinguish "sent as null"
     # (clear to default) from "not sent" (don't touch).
@@ -3347,13 +3436,16 @@ async def update_model_settings(
             request.deepseek_v41_ced_prefill_enabled if is_v41 else None
         )
     dropped_helper = None
+    silent_null_reason = None
     if "prefill_helper_node_id" in sent:
         supported = stage_adapter_for(
             entry.config_model_type, staged.engine_type, entry.model_path
         )
+        requested_node = request.prefill_helper_node_id or None
         dropped_helper = current_settings.prefill_helper_node_id
+        silent_null_reason = _silent_null(sent, supported, requested_node, dropped_helper)
         current_settings.prefill_helper_node_id = (
-            (request.prefill_helper_node_id or None) if supported else None
+            requested_node if supported else None
         )
     if "prefill_helper_layers" in sent:
         layers = request.prefill_helper_layers
@@ -3889,6 +3981,14 @@ async def update_model_settings(
             entry.engine.configure_prefill_helper(current_settings)
         else:
             prepare_prefill_helper(entry, current_settings)
+        _log_arming_save(
+            model_id,
+            arming_before,
+            current_settings,
+            settings_manager,
+            silent_null=silent_null_reason is not None,
+            silent_null_reason=silent_null_reason,
+        )
 
     # A failed load is cached to prevent clients from retrying the same broken
     # configuration on every request. Clear that cache only when the effective

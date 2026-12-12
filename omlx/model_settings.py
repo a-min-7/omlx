@@ -1117,6 +1117,41 @@ class ModelSettingsManager:
 
             return ModelSettings()
 
+    def arming_state(self, model_id: str, *, stat_file: bool = True) -> dict:
+        """The persisted Prefill Accelerator arming for one model (#79).
+
+        ``armed`` is the settings' intent, not the runtime: a model can be
+        armed and its helper stopped, or unarmed and (until the next reload)
+        still accelerated. The rig-check and the admin view report the two
+        side by side for exactly that reason.
+
+        ``layers`` is an integer, or the string ``"auto"`` when the node is set
+        and no layer count is (the documented Auto mode -- Qwen3.8 runs that
+        way). A layer count *without* a node is the misconfiguration: it
+        silently does nothing, so it is named rather than reported as armed.
+
+        ``file_mtime`` is the settings file's mtime, a forensic hint: any save
+        for any model bumps it, so it says when the file was last written, not
+        when these keys changed.
+        """
+        settings = self.get_settings(model_id)
+        node = getattr(settings, "prefill_helper_node_id", None) or None
+        layers = getattr(settings, "prefill_helper_layers", None)
+        state: dict[str, Any] = {
+            "armed": node is not None,
+            "node_id": node,
+            "layers": "auto" if (node is not None and layers is None) else layers,
+            "settings_path": str(self.settings_file),
+        }
+        if node is None and layers is not None:
+            state["misconfigured"] = "prefill_helper_layers set without a node"
+        if stat_file:
+            try:
+                state["file_mtime"] = int(self.settings_file.stat().st_mtime)
+            except OSError:
+                state["file_mtime"] = None
+        return state
+
     def has_settings(self, model_id: str) -> bool:
         """Return True when settings for the model are saved."""
         with self._lock:
