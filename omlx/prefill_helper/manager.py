@@ -65,6 +65,9 @@ _BUSY_MAX_DEFER_S = 600.0
 # A session death this soon after another model took the Mac is a displacement.
 # Later than that, a dropped connection is a blip and the helper retries.
 _REPLACED_WINDOW_S = 30.0
+# A start that holds the node lock this long is warned about once: an
+# unanswered prompt or a hung copy is otherwise visible only in a status.
+_LOCK_WARN_S = 600.0
 _SPEEDS_LOCK = threading.Lock()
 
 
@@ -555,6 +558,7 @@ _NODE_LOCKS_LOCK = threading.Lock()
 # Which model is mid-start on a Mac, and since when: the waiter names it and
 # its wait, so a stuck copy or an unanswered prompt is visible, not silent.
 _NODE_STARTS: dict[str, tuple[str, float]] = {}
+_NODE_START_WARNED: set[str] = set()
 
 
 def _start_in_progress(node_id: str | None) -> str:
@@ -566,7 +570,16 @@ def _start_in_progress(node_id: str | None) -> str:
     if entry is None:
         return ""
     model, began = entry
-    return f"{model} has been starting a helper for {int(time.monotonic() - began)} s"
+    elapsed = time.monotonic() - began
+    if elapsed >= _LOCK_WARN_S and node_id not in _NODE_START_WARNED:
+        _NODE_START_WARNED.add(node_id)
+        logger.warning(
+            "Prefill helper start on %s has held the node for %d s; another "
+            "model is waiting",
+            node_id,
+            int(elapsed),
+        )
+    return f"{model} has been starting a helper for {int(elapsed)} s"
 
 
 def _node_lock(node_id: str | None) -> threading.Lock | None:
@@ -988,6 +1001,10 @@ class PrefillHelperManager:
         self._took_over = True
         return ""
 
+    @staticmethod
+    def _refuse_busy(busy: str) -> None:
+        raise _BusyHelper(busy, f"another model is using the helper: {busy}")
+
     def _start(self) -> None:
         lock = _node_lock(self.node_id)
         if lock is not None and not lock.acquire(blocking=False):
@@ -996,18 +1013,19 @@ class PrefillHelperManager:
                 waiting or "another model is starting a helper on that Mac",
                 "another model is already starting a helper on that Mac",
             )
-        if lock is not None:
-            with _NODE_LOCKS_LOCK:
-                _NODE_STARTS[self.node_id] = (
-                    Path(self.model_path).name,
-                    time.monotonic(),
-                )
         try:
+            if lock is not None:
+                with _NODE_LOCKS_LOCK:
+                    _NODE_STARTS[self.node_id] = (
+                        Path(self.model_path).name,
+                        time.monotonic(),
+                    )
             self._start_on_node()
         finally:
             if lock is not None:
                 with _NODE_LOCKS_LOCK:
                     _NODE_STARTS.pop(self.node_id, None)
+                    _NODE_START_WARNED.discard(self.node_id)
                 lock.release()
 
     def _start_on_node(self) -> None:
@@ -1016,7 +1034,7 @@ class PrefillHelperManager:
         self._took_over = False
         busy = self._busy_refusal()
         if busy:
-            raise _BusyHelper(busy)
+            self._refuse_busy(busy)
         self._set("connecting", node_id=self.node_id)
         prep = _take_prep(self.model_path)
         adopted = None
@@ -1044,7 +1062,7 @@ class PrefillHelperManager:
             # Before the copy too: it can delete older copies and move GBs.
             busy = self._busy_refusal()
             if busy:
-                raise _BusyHelper(busy)
+                self._refuse_busy(busy)
             model_dir = _prepare_files(
                 launcher,
                 target,
@@ -1056,7 +1074,7 @@ class PrefillHelperManager:
             )
             busy = self._busy_refusal()
             if busy:
-                raise _BusyHelper(busy)
+                self._refuse_busy(busy)
             process, held = _launch_fitting(
                 launcher,
                 target,
