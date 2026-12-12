@@ -809,8 +809,48 @@ class PrefillHelperManager:
         with self._lock:
             status = self._status
             state, now = status["state"], time.monotonic()
+            # A daemon releases an idle session, and the manager can hold the
+            # dead session object while its state still reads ready/working.
+            # Treat that as offline, or the scheduler treats the object as a
+            # live helper and every long prompt runs here (#151).
+            session = self._session
+            stale = session is not None and not session.alive
+            if stale:
+                if state not in ("off", "stopped"):
+                    state = "offline"
+                # Two seconds after a release the watcher tears the session
+                # down and says "offline" once. If this branch runs, the slot
+                # survived the watcher: the session died without a teardown.
+                # Name the cause here, under its own note key, so that warning
+                # is not muted by the genuine-offline one (#151 review).
+                if now - self._noted.get("released", float("-inf")) >= _NOTE_LOCAL_S:
+                    self._noted["released"] = now
+                    # The fields that separate a dead worker thread from a
+                    # silently dead socket on the next occurrence: the state
+                    # the stale object survived in, and whether the worker
+                    # still runs (alive is constant here: not alive is the
+                    # definition of stale).
+                    jobs = None
+                    running = None
+                    try:
+                        jobs = session.client.job_count()
+                    except Exception:  # noqa: BLE001 - a diagnostic only
+                        jobs = None
+                    try:
+                        running = self.running()
+                    except Exception:  # noqa: BLE001 - a diagnostic only
+                        running = None
+                    logger.warning(
+                        "Prefill helper for %s: the held session is gone "
+                        "(state=%s, running=%s, jobs=%s); a retry is queued "
+                        "or already pending",
+                        Path(self.model_path).name,
+                        status.get("state"),
+                        running,
+                        jobs,
+                    )
             # A helper that is being detached still says ready.
-            if (
+            elif (
                 state not in ("off", "stopped", "ready")
                 and now - self._noted.get(state, float("-inf")) >= _NOTE_LOCAL_S
             ):
@@ -823,10 +863,11 @@ class PrefillHelperManager:
                 )
             if (
                 state == "offline"
-                and time.time() - status["since"] >= _RETRY_ON_USE_S
+                and (stale or time.time() - status["since"] >= _RETRY_ON_USE_S)
                 and self._commands.empty()
             ):
                 # Unlike Retry, a tick keeps the backoff growing if it fails.
+                # A stale session is not a backoff: re-arm on this prompt.
                 self._commands.put(("tick",))
 
     def stop(self) -> None:

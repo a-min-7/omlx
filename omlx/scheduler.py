@@ -8019,12 +8019,21 @@ class Scheduler:
         it. A block drafter's layers come back from whichever Mac runs them.
         """
         session = self._prefill_helper
+        if session is not None and not session.alive:
+            # A daemon releases an idle session; the manager can hold the dead
+            # session object while its state still reads ready/working. Treat
+            # it as missing, or no lazy retry fires and every long prompt runs
+            # here silently (#151: last loop=helper rows at 12:11-12:17 while
+            # the manager reported working/ready).
+            session = None
         if (
             session is None
             and self._prefill_helper_retry is not None
             and len(tokens) - 1 >= MIN_TOKENS
         ):
-            # A helper back after a sleep can wait minutes in backoff.
+            # A helper back after a sleep can wait minutes in backoff; the
+            # retry only queues a command, so the slot cannot change inside
+            # this call (the next request picks up the re-armed session).
             self._prefill_helper_retry()
         drafter = _block_drafter_for(self.model)
         if (
