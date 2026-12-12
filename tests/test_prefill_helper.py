@@ -2290,12 +2290,19 @@ def test_a_helper_daemon_is_planned_with_the_room_it_keeps(monkeypatch):
         memory_plan=lambda path: (2 * gib, [gib] * 40), split_limit=lambda n: n - 1
     )
     info = {"budgets": [24 * gib], "reserve": 6 * gib}
+    target = agent.AgentTarget("n", "nvidia1", "10.0.0.9", "ethernet", 7001, _KEY)
     daemon = SimpleNamespace(
-        resolve_target=lambda node: SimpleNamespace(link="ethernet"),
-        remote_info=lambda target: info,
+        VIA=agent.VIA,
+        resolve_target=lambda node: target,
+        remote_info=lambda target, host=None: info,
         incompatible=lambda *args: None,
     )
     monkeypatch.setattr(helper_routes, "transport_for", lambda node: daemon)
+    # _check reads the device registry; this test only needs the memory row.
+    paired = {"n": {"friendly_name": "nvidia1"}}
+    registry = SimpleNamespace(get=paired.get, is_paired=paired.__contains__)
+    monkeypatch.setattr(helper_routes, "get_device_registry", lambda: registry)
+    monkeypatch.setattr(helper_routes, "forget_host", lambda node: None)
     device = {"node_id": "n", "friendly_name": "nvidia1"}
     assert helper_routes._candidate(device, "/m", adapter)["layers_fit"] == 16
     assert manager_module.held_layers(adapter, "/m", info, "nvidia1") == 16
