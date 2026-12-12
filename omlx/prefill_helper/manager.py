@@ -538,6 +538,21 @@ _PREPS_LOCK = threading.Lock()
 _HOLDERS: dict[str, tuple[Any, str, Any]] = {}
 _HOLDERS_LOCK = threading.Lock()
 
+# One start at a time per helper Mac: two launches signal each other's
+# processes away, and one of them then connects to a process that is gone.
+_NODE_LOCKS: dict[str, threading.Lock] = {}
+_NODE_LOCKS_LOCK = threading.Lock()
+
+
+def _node_lock(node_id: str | None) -> threading.Lock | None:
+    if node_id is None:
+        return None
+    with _NODE_LOCKS_LOCK:
+        lock = _NODE_LOCKS.get(node_id)
+        if lock is None:
+            lock = _NODE_LOCKS[node_id] = threading.Lock()
+        return lock
+
 
 def _set_holder(
     node_id: str | None, session: Any, model: str = "", owner: Any = None
@@ -560,8 +575,8 @@ def _drop_holder(node_id: str | None, session: Any) -> None:
             _HOLDERS.pop(node_id, None)
 
 
-def _busy_holder(node_id: str | None) -> str:
-    """The model whose request is using *node_id*'s helper, if any.
+def _holder_model(node_id: str | None) -> str:
+    """The model of a live holder on *node_id*, busy or not.
 
     A holder whose manager thread has died is no holder: nothing would ever
     poll it again, so waiting on it would mean waiting for a restart.
@@ -581,8 +596,18 @@ def _busy_holder(node_id: str | None) -> str:
             thread is not None and thread.is_alive()
         ):
             return ""
-    if getattr(session, "busy", lambda: False)():
-        return model or "another model"
+    return model or "another model"
+
+
+def _busy_holder(node_id: str | None) -> str:
+    """The model whose request is using *node_id*'s helper, if any."""
+    if not _holder_model(node_id):
+        return ""
+    with _HOLDERS_LOCK:
+        entry = _HOLDERS.get(node_id)
+    session = entry[0] if entry is not None else None
+    if session is not None and getattr(session, "busy", lambda: False)():
+        return entry[1] or "another model"
     return ""
 
 
@@ -859,8 +884,19 @@ class PrefillHelperManager:
                     logger.info("Prefill helper stopped: %s", why)
                     self._set("stopped", node_id=self.node_id, reason=why)
                 else:
-                    attempt = 1
-                    self._set("offline", reason=reason)
+                    other = _holder_model(self.node_id)
+                    if other:
+                        # Another model's helper has the Mac: stand down and
+                        # leave it there. The polite path above says the same;
+                        # this covers the connection that died mid-signal,
+                        # which used to retry and take the Mac back.
+                        wanted = False
+                        why = f"{name} is now helping {other}"
+                        logger.info("Prefill helper stopped: %s", why)
+                        self._set("stopped", node_id=self.node_id, reason=why)
+                    else:
+                        attempt = 1
+                        self._set("offline", reason=reason)
                 continue
             try:
                 self._start()
@@ -919,6 +955,16 @@ class PrefillHelperManager:
         return ""
 
     def _start(self) -> None:
+        lock = _node_lock(self.node_id)
+        if lock is not None and not lock.acquire(blocking=False):
+            raise _BusyHelper("another model is starting a helper on that Mac")
+        try:
+            self._start_on_node()
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _start_on_node(self) -> None:
         launcher = self.launcher or transport_for(self.node_id)
         self._start_seq = self._abort_seq
         self._took_over = False

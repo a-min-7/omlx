@@ -3205,3 +3205,44 @@ def test_a_helpers_busy_request_is_not_taken_from_it(tmp_path):
         manager_module._set_holder("node-1", None)
         if manager is not None:
             manager.close()
+
+
+def test_only_one_start_per_helper_mac_at_a_time(tmp_path):
+    """Two launches on one node signal each other away; serialise them."""
+    attached = []
+    fake = _FakeLauncher(None, missing=[], free=60 << 30)
+    lock = manager_module._node_lock("node-1")
+    lock.acquire()
+    manager = None
+    try:
+        manager = _manager(fake, attached, tmp_path / "speeds.json")
+        manager.configure("node-1", None)
+        status = _wait_state(manager, "waiting")
+        assert "starting a helper" in status["reason"]
+        assert fake.launched == []
+    finally:
+        lock.release()
+    manager.retry()  # the backoff is 15 s; ask again now that the lock is free
+    _wait_state(manager, "ready")
+    manager.close()
+
+
+def test_a_displaced_manager_stands_down_instead_of_taking_the_mac_back(tmp_path):
+    attached = []
+    fake = _FakeLauncher(None, missing=[], free=60 << 30)
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None)
+    _wait_state(manager, "ready")
+    launched = len(fake.launched)
+    other = SimpleNamespace(alive=True, busy=lambda: False)
+    owner = SimpleNamespace(
+        _closed=False, _thread=SimpleNamespace(is_alive=lambda: True)
+    )
+    manager_module._set_holder("node-1", other, "other-model", owner)
+    # The socket dies abruptly (the process was signalled), not the polite stop.
+    manager._session.client.close()
+    status = _wait_state(manager, "stopped", reason="other-model", timeout=15)
+    time.sleep(1.0)
+    assert len(fake.launched) == launched, "the displaced manager restarted itself"
+    assert manager.status()["state"] == "stopped"
+    manager.close()
