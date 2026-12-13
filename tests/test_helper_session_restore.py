@@ -141,12 +141,15 @@ def _session(*, alive=True, name="helper-a", stopped=False, replaced=False):
     )
 
 
-def _displaced_manager(*, session, node_id="node-displaced"):
+def _displaced_manager(*, session, node_id="node-displaced", since=None):
     manager = _manager(session=session, state="stopped")
     manager.node_id = node_id
     manager._status = {
         "state": "stopped",
-        "since": time.time(),
+        # A displaced stop is normally old when the next long prompt arrives
+        # (the 19:30 stop was read 17 hours later); a fresh one is the
+        # ping-pong case and is passed explicitly by its test.
+        "since": time.time() - 120 if since is None else since,
         "reason": "helper-a is now helping another model",
         "displaced": True,
     }
@@ -238,18 +241,27 @@ def test_a_displaced_helper_waits_for_the_other_model_to_let_go(caplog):
         manager_module._set_holder(node, None, model="")
 
 
-def test_a_dead_session_under_a_displaced_stop_re_arms(caplog):
-    """The stale branch must not preserve a displaced stop."""
+def test_a_dead_session_under_a_displaced_stop_re_arms(caplog, monkeypatch):
+    """The stale branch must not preserve a displaced stop.
+
+    The worker stands the dead session down first (it never starts on its
+    own: that is what flapped, see the settle test below), so the re-arm is
+    the prompt path once the node has settled.
+    """
+    monkeypatch.setattr(manager_module, "_DISPLACED_SETTLE_S", 0.05)
     manager = _displaced_manager(
         session=_session(alive=False, stopped=True, replaced=True)
     )
     started, _ = _start_worker(manager)
     try:
         with caplog.at_level("INFO", logger="omlx.prefill_helper.manager"):
-            manager.retry_if_offline()
+            manager.retry_if_offline()  # stands the dead session down
+            time.sleep(0.1)
+            manager.retry_if_offline()  # settled: re-arms
             assert _wait_state(manager, "ready")
         assert started == [1]
-        assert "that model is gone" in caplog.text
+        assert "that model is gone" not in caplog.text
+        assert "is now helping another model" in caplog.text
     finally:
         manager.close()
 
@@ -308,3 +320,37 @@ def test_an_operator_stop_is_not_reported_as_displaced():
     # A running helper is not displaced either.
     manager._status = {"state": "ready", "since": time.time()}
     assert manager.displacement() == {"displaced": False, "holder": None}
+
+
+def test_a_fresh_displacement_does_not_re_arm(caplog):
+    """The ping-pong pin (2026-12-13, live): a helper that has just lost the
+    Mac must not take it back while the displacer is still starting."""
+    manager = _displaced_manager(session=None, since=time.time())
+    with caplog.at_level("INFO", logger="omlx.prefill_helper.manager"):
+        manager.retry_if_offline()
+    assert manager._commands.empty()
+    assert "letting the Mac settle" in caplog.text
+
+
+def test_a_displacer_mid_start_keeps_the_re_arm_off(caplog):
+    """The holder table is empty for the whole start: the start itself must
+    also count as occupied, or the re-arm lands inside that gap."""
+    node = "node-mid-start"
+    manager = _displaced_manager(session=None, node_id=node)
+    with manager_module._NODE_LOCKS_LOCK:
+        manager_module._NODE_STARTS[node] = ("Qwen3.6-27B-4bit", time.monotonic())
+    try:
+        with caplog.at_level("INFO", logger="omlx.prefill_helper.manager"):
+            manager.retry_if_offline()
+        assert manager._commands.empty()
+        assert "letting the Mac settle" in caplog.text
+    finally:
+        with manager_module._NODE_LOCKS_LOCK:
+            manager_module._NODE_STARTS.pop(node, None)
+
+
+def test_a_settled_free_node_re_arms():
+    """And the recovery case: an old stop on a node nobody holds re-arms."""
+    manager = _displaced_manager(session=None, since=time.time() - 600)
+    manager.retry_if_offline()
+    assert manager._commands.get_nowait() == ("retry",)

@@ -65,6 +65,10 @@ _BUSY_MAX_DEFER_S = 600.0
 # A session death this soon after another model took the Mac is a displacement.
 # Later than that, a dropped connection is a blip and the helper retries.
 _REPLACED_WINDOW_S = 30.0
+# A displaced helper re-arms only after its node has looked free this long: no
+# live holder and no start in progress. Shorter than a start, and two loaded
+# models on one node take the Mac from each other in a loop (2026-12-13).
+_DISPLACED_SETTLE_S = 60.0
 # A start that holds the node lock this long is warned about once: an
 # unanswered prompt or a hung copy is otherwise visible only in a status.
 _LOCK_WARN_S = 600.0
@@ -886,22 +890,55 @@ class PrefillHelperManager:
                 # A stale session is not a backoff: re-arm on this prompt.
                 self._commands.put(("tick",))
             elif displaced and self._commands.empty():
+                settled = self._displacement_settled(status)
                 holder = _holder_model(self.node_id)
-                note = "displaced_held" if holder else "displaced"
+                note = "displaced" if settled else "displaced_held"
                 if now - self._noted.get(note, float("-inf")) >= _NOTE_LOCAL_S:
                     self._noted[note] = now
+                    if settled:
+                        why = "re-arming on this prompt"
+                    elif holder:
+                        why = f"waiting for {holder} to let go"
+                    else:
+                        # The holder table is empty but the Mac may be
+                        # mid-start: the settle window is what keeps two
+                        # loaded models from taking it from each other.
+                        why = "letting the Mac settle after the displacement"
                     logger.info(
                         "Prefill helper for %s: %s; %s",
                         Path(self.model_path).name,
                         status.get("reason") or "another model took this Mac",
-                        f"waiting for {holder} to let go"
-                        if holder
-                        else "re-arming on this prompt",
+                        why,
                     )
-                if not holder:
+                if settled:
                     # Retry, not tick: a stand-down leaves the worker with
                     # wanted=False, so a tick could never start it.
                     self._commands.put(("retry",))
+
+    def _displacement_settled(self, status: dict[str, Any]) -> bool:
+        """Whether a displaced stop may be retried now.
+
+        Three conditions, all needed: the stop itself is older than the
+        settle window, no live helper holds the node, and no other model is
+        mid-start on it. The last one is the correction that matters — between
+        the displaced teardown and the displacer's session attaching the
+        holder table is empty for the whole start, so a holder-only test
+        re-armed inside that gap and two loaded models took the Mac from each
+        other in a loop (2026-12-13, five cycles in three minutes, live).
+
+        The stop's ``since`` is re-stamped by every displacement, so a helper
+        that keeps losing the Mac never looks settled.
+        """
+        if time.time() - float(status.get("since") or 0.0) < _DISPLACED_SETTLE_S:
+            return False
+        if _holder_model(self.node_id):
+            return False
+        if self.node_id is not None:
+            with _NODE_LOCKS_LOCK:
+                entry = _NODE_STARTS.get(self.node_id)
+            if entry is not None and time.monotonic() - entry[1] < _LOCK_WARN_S:
+                return False
+        return True
 
     def stop(self) -> None:
         """Stop the helper but keep the choice; Retry starts it again."""
@@ -1050,36 +1087,28 @@ class PrefillHelperManager:
                 reason = self._session.last_error or "the connection was lost"
                 self._teardown()
                 if stopped:
+                    # A displacement is stood down here and decided on the
+                    # prompt path (retry_if_offline), once the node has
+                    # settled: re-arming from this watch would take the Mac
+                    # back from the displacer inside its own start, and two
+                    # loaded models would swap the helper forever (#151).
                     why = (
                         f"{name} is now helping another model"
                         if replaced
                         else f"Stopped on {name}"
                     )
-                    if replaced and not _holder_model(self.node_id):
-                        # Displaced, and the model that took this Mac is gone:
-                        # a loss, not a decision, so re-arm instead of
-                        # standing down (#151). Only reached when a prompt or
-                        # a retry asked, so nothing here runs on its own.
-                        # Falls through to the start below.
-                        logger.info(
-                            "Prefill helper re-arming: %s; that model is gone", why
-                        )
-                        attempt = 1
-                    else:
-                        # The user stopped it on that Mac, or the other model
-                        # still holds the node: do not start it again.
-                        wanted = False
-                        logger.info("Prefill helper stopped: %s", why)
-                        self._set(
-                            "stopped",
-                            node_id=self.node_id,
-                            reason=why,
-                            # Recorded, not parsed from the reason text: only a
-                            # displacement may be retried on use later, never an
-                            # operator's stop.
-                            displaced=bool(replaced),
-                        )
-                        continue
+                    wanted = False
+                    logger.info("Prefill helper stopped: %s", why)
+                    self._set(
+                        "stopped",
+                        node_id=self.node_id,
+                        reason=why,
+                        # Recorded, not parsed from the reason text: only a
+                        # displacement may be retried on use later, never an
+                        # operator's stop.
+                        displaced=bool(replaced),
+                    )
+                    continue
                 else:
                     other, busy, age = _holder_details(self.node_id)
                     if other and (busy or age <= _REPLACED_WINDOW_S):

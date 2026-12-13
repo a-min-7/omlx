@@ -1210,6 +1210,9 @@ def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch, caplog)
 def test_manager_retries_a_lost_helper_but_not_a_stopped_one(tmp_path, monkeypatch):
     monkeypatch.setattr(manager_module, "_RETRY_DELAYS_S", (0.05,))
     monkeypatch.setattr(manager_module, "_WATCH_S", 0.05)
+    # The displacement branch is what this test is about; the settle window
+    # in front of it is pinned in test_helper_session_restore.py.
+    monkeypatch.setattr(manager_module, "_DISPLACED_SETTLE_S", 0.0)
     attached = []
     fake = _FakeLauncher(None)
     manager = _manager(fake, attached, tmp_path / "speeds.json")
