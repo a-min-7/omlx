@@ -278,3 +278,33 @@ def test_a_dead_displaced_session_waits_while_the_holder_is_live():
     finally:
         displaced.close()
         manager_module._set_holder(node, None, model="")
+
+
+def test_displacement_reports_a_retryable_stop_and_its_holder():
+    """The /health boolean's source: only a displaced stop is reported."""
+    node = "node-displacement-report"
+    holder = _session(name="helper-a")
+    manager_module._set_holder(node, holder, model="Qwen3.6-27B-4bit")
+    manager = _displaced_manager(session=None, node_id=node)
+    try:
+        assert manager.displacement() == {
+            "displaced": True,
+            "holder": "Qwen3.6-27B-4bit",
+        }
+    finally:
+        manager_module._set_holder(node, None, model="")
+    # The holder is gone: still displaced, and a long prompt would re-arm it.
+    assert manager.displacement() == {"displaced": True, "holder": None}
+
+
+def test_an_operator_stop_is_not_reported_as_displaced():
+    manager = _manager(session=None, state="stopped")
+    manager._status = {
+        "state": "stopped",
+        "since": time.time(),
+        "reason": "Stopped on helper-a",
+    }
+    assert manager.displacement() == {"displaced": False, "holder": None}
+    # A running helper is not displaced either.
+    manager._status = {"state": "ready", "since": time.time()}
+    assert manager.displacement() == {"displaced": False, "holder": None}

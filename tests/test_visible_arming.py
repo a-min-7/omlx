@@ -181,7 +181,12 @@ class TestHealthArming:
             server_mod._server_state.settings_manager = old_sm
         assert body["prefill_helper_armed"] == {"armed": True}
         assert body["prefill_helper_running"] == {
-            "armed": {"session_alive": True, "jobs": 3}
+            "armed": {
+                "session_alive": True,
+                "jobs": 3,
+                "displaced": False,
+                "holder": None,
+            }
         }
 
     @pytest.mark.asyncio
@@ -214,7 +219,102 @@ class TestHealthArming:
         # The manager's self-reported state says "stopped", but the live facts
         # are what a watchdog reads: a dead session and no jobs (#151).
         assert body["prefill_helper_running"] == {
-            "armed": {"session_alive": False, "jobs": 0}
+            "armed": {
+                "session_alive": False,
+                "jobs": 0,
+                "displaced": False,
+                "holder": None,
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_displaced_stop_is_distinguishable_from_a_terminal_one(
+        self, manager
+    ):
+        """#151: both stops read the same in `reason`; only the flag separates a
+        retry-in-waiting from one that stays down until an operator acts."""
+        from fastapi import Response
+
+        from omlx import server as server_mod
+
+        pool = MagicMock()
+        pool.get_loaded_model_ids.return_value = ["armed"]
+        entry = SimpleNamespace(engine=MagicMock())
+        entry.engine.prefill_helper = SimpleNamespace(
+            node_id="node-a",
+            session_alive=lambda: False,
+            live_jobs=lambda: 0,
+            displacement=lambda: {
+                "displaced": True,
+                "holder": "Qwen3.6-27B-4bit",
+            },
+        )
+        pool.get_entry.return_value = entry
+        old_pool, old_sm = (
+            server_mod._server_state.engine_pool,
+            server_mod._server_state.settings_manager,
+        )
+        try:
+            server_mod._server_state.engine_pool = pool
+            server_mod._server_state.settings_manager = manager
+            body = await server_mod.health(Response())
+        finally:
+            server_mod._server_state.engine_pool = old_pool
+            server_mod._server_state.settings_manager = old_sm
+        assert body["prefill_helper_running"] == {
+            "armed": {
+                "session_alive": False,
+                "jobs": 0,
+                "displaced": True,
+                "holder": "Qwen3.6-27B-4bit",
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_failing_displacement_nulls_only_its_own_entry(self, manager):
+        """t4's F3: the guard around displacement() is untested otherwise, and
+        moving the call back above the try keeps every other test green."""
+        from fastapi import Response
+
+        from omlx import server as server_mod
+
+        def boom():
+            raise RuntimeError("boom")
+
+        pool = MagicMock()
+        pool.get_loaded_model_ids.return_value = ["boom-model", "ok-model"]
+        loud = SimpleNamespace(engine=MagicMock())
+        loud.engine.prefill_helper = SimpleNamespace(
+            node_id="node-a",
+            session_alive=lambda: False,
+            live_jobs=lambda: 0,
+            displacement=boom,
+        )
+        quiet = SimpleNamespace(engine=MagicMock())
+        quiet.engine.prefill_helper = SimpleNamespace(
+            node_id="node-b",
+            session_alive=lambda: True,
+            live_jobs=lambda: 1,
+            displacement=lambda: {"displaced": False, "holder": None},
+        )
+        pool.get_entry.side_effect = {"boom-model": loud, "ok-model": quiet}.get
+        old_pool, old_sm = (
+            server_mod._server_state.engine_pool,
+            server_mod._server_state.settings_manager,
+        )
+        try:
+            server_mod._server_state.engine_pool = pool
+            server_mod._server_state.settings_manager = manager
+            body = await server_mod.health(Response())
+        finally:
+            server_mod._server_state.engine_pool = old_pool
+            server_mod._server_state.settings_manager = old_sm
+        assert body["prefill_helper_running"]["boom-model"] is None
+        assert body["prefill_helper_running"]["ok-model"] == {
+            "session_alive": True,
+            "jobs": 1,
+            "displaced": False,
+            "holder": None,
         }
 
 

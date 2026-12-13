@@ -806,6 +806,10 @@ class PrefillHelperManager:
 
         Only when offline or displaced: any queued command cancels a copy
         waiting for the user.
+
+        A displaced stop waits for the holder to go: this never takes the Mac
+        from a live session, so a holder that stays idle indefinitely is
+        resolved only by an operator — unarm it, or POST retry for this model.
         """
         with self._lock:
             status = self._status
@@ -920,6 +924,28 @@ class PrefillHelperManager:
         with self._lock:
             session = self._session
         return bool(session is not None and session.alive)
+
+    def displacement(self) -> dict[str, Any]:
+        """Whether the helper is only stopped because another model took it.
+
+        #151: a displaced stop is retried on use once the holder lets go,
+        whereas an operator's stop stays terminal — so a watchdog must be able
+        to tell the two apart. The stopped reason text cannot: a displaced
+        helper and one stopped before this fix read identically.
+
+        ``displaced`` means "waiting for a holder to let go", nothing more: a
+        re-arm in flight and a failed re-arm both report False, and only a
+        terminal stop needs an operator. A null ``holder`` means no holder is
+        visible to THIS process (``_HOLDERS`` is per-process), which is the
+        same assumption every politeness check in this file makes, not proof
+        that no other model holds the node.
+        """
+        with self._lock:
+            status = self._status
+            displaced = status["state"] == "stopped" and bool(status.get("displaced"))
+        if not displaced:
+            return {"displaced": False, "holder": None}
+        return {"displaced": True, "holder": _holder_model(self.node_id) or None}
 
     def live_jobs(self) -> int:
         """Helper jobs open right now, i.e. prefills running on the accelerator.

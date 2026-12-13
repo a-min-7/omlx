@@ -3589,12 +3589,20 @@ async def health(response: Response):
                 if helper is not None:
                     # #151: the manager's state string can say ready/working
                     # while the session is gone, so a watchdog gets the live
-                    # facts instead: is the session connected, and how many
-                    # jobs are open.
+                    # facts instead: is the session connected, how many jobs
+                    # are open, and — when it is stopped — whether another
+                    # model took it (retryable on use) or an operator stopped
+                    # it (terminal). Both stops read the same in `reason`.
+                    displacement = getattr(helper, "displacement", None)
                     try:
+                        taken = (
+                            displacement() if callable(displacement) else None
+                        ) or {"displaced": False, "holder": None}
                         running_models[model_id] = {
                             "session_alive": bool(helper.session_alive()),
                             "jobs": int(helper.live_jobs() or 0),
+                            "displaced": bool(taken.get("displaced")),
+                            "holder": taken.get("holder"),
                         }
                     except Exception:  # noqa: BLE001
                         running_models[model_id] = None
