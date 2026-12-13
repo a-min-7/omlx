@@ -802,13 +802,22 @@ class PrefillHelperManager:
         self._commands.put(("retry",))
 
     def retry_if_offline(self) -> None:
-        """Log that a long prompt runs here, and retry a helper that is offline.
+        """Log that a long prompt runs here, and retry a helper that is lost.
 
-        Only when offline: any queued command cancels a copy waiting for the user.
+        Only when offline or displaced: any queued command cancels a copy
+        waiting for the user.
         """
         with self._lock:
             status = self._status
             state, now = status["state"], time.monotonic()
+            # A displaced helper is recorded "stopped", which the gate below
+            # never retried: another armed model took the Mac, and this model
+            # then ran every long prompt on the host until an operator POSTed
+            # retry (2026-12-12 19:30 -> 2026-12-13 14:15: 2,769 requests, no
+            # loop=helper row). A displacement is a loss, not a decision, so
+            # it is retryable on use — but only once that model's session is
+            # gone, so a live prefill is never stolen (#151).
+            displaced = state == "stopped" and bool(status.get("displaced"))
             # A daemon releases an idle session, and the manager can hold the
             # dead session object while its state still reads ready/working.
             # Treat that as offline, or the scheduler treats the object as a
@@ -816,7 +825,9 @@ class PrefillHelperManager:
             session = self._session
             stale = session is not None and not session.alive
             if stale:
-                if state not in ("off", "stopped"):
+                if state not in ("off", "stopped") or displaced:
+                    # A displaced stop whose session object died under it is
+                    # not terminal either: nothing would ever retry it.
                     state = "offline"
                 # Two seconds after a release the watcher tears the session
                 # down and says "offline" once. If this branch runs, the slot
@@ -862,13 +873,31 @@ class PrefillHelperManager:
                     status.get("reason") or state,
                 )
             if (
-                state == "offline"
+                not displaced
+                and state == "offline"
                 and (stale or time.time() - status["since"] >= _RETRY_ON_USE_S)
                 and self._commands.empty()
             ):
                 # Unlike Retry, a tick keeps the backoff growing if it fails.
                 # A stale session is not a backoff: re-arm on this prompt.
                 self._commands.put(("tick",))
+            elif displaced and self._commands.empty():
+                holder = _holder_model(self.node_id)
+                note = "displaced_held" if holder else "displaced"
+                if now - self._noted.get(note, float("-inf")) >= _NOTE_LOCAL_S:
+                    self._noted[note] = now
+                    logger.info(
+                        "Prefill helper for %s: %s; %s",
+                        Path(self.model_path).name,
+                        status.get("reason") or "another model took this Mac",
+                        f"waiting for {holder} to let go"
+                        if holder
+                        else "re-arming on this prompt",
+                    )
+                if not holder:
+                    # Retry, not tick: a stand-down leaves the worker with
+                    # wanted=False, so a tick could never start it.
+                    self._commands.put(("retry",))
 
     def stop(self) -> None:
         """Stop the helper but keep the choice; Retry starts it again."""
@@ -995,15 +1024,36 @@ class PrefillHelperManager:
                 reason = self._session.last_error or "the connection was lost"
                 self._teardown()
                 if stopped:
-                    # The user stopped it on that Mac; do not start it again.
-                    wanted = False
                     why = (
                         f"{name} is now helping another model"
                         if replaced
                         else f"Stopped on {name}"
                     )
-                    logger.info("Prefill helper stopped: %s", why)
-                    self._set("stopped", node_id=self.node_id, reason=why)
+                    if replaced and not _holder_model(self.node_id):
+                        # Displaced, and the model that took this Mac is gone:
+                        # a loss, not a decision, so re-arm instead of
+                        # standing down (#151). Only reached when a prompt or
+                        # a retry asked, so nothing here runs on its own.
+                        # Falls through to the start below.
+                        logger.info(
+                            "Prefill helper re-arming: %s; that model is gone", why
+                        )
+                        attempt = 1
+                    else:
+                        # The user stopped it on that Mac, or the other model
+                        # still holds the node: do not start it again.
+                        wanted = False
+                        logger.info("Prefill helper stopped: %s", why)
+                        self._set(
+                            "stopped",
+                            node_id=self.node_id,
+                            reason=why,
+                            # Recorded, not parsed from the reason text: only a
+                            # displacement may be retried on use later, never an
+                            # operator's stop.
+                            displaced=bool(replaced),
+                        )
+                        continue
                 else:
                     other, busy, age = _holder_details(self.node_id)
                     if other and (busy or age <= _REPLACED_WINDOW_S):
@@ -1015,11 +1065,13 @@ class PrefillHelperManager:
                         wanted = False
                         why = f"{name} is now helping {other}"
                         logger.info("Prefill helper stopped: %s", why)
-                        self._set("stopped", node_id=self.node_id, reason=why)
+                        self._set(
+                            "stopped", node_id=self.node_id, reason=why, displaced=True
+                        )
                     else:
                         attempt = 1
                         self._set("offline", reason=reason)
-                continue
+                    continue
             try:
                 self._start()
                 attempt = 0

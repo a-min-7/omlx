@@ -13,6 +13,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from omlx.prefill_helper import manager as manager_module
 from omlx.prefill_helper.manager import PrefillHelperManager
 from omlx.scheduler import Scheduler, SchedulerConfig
 
@@ -110,3 +111,170 @@ def test_an_alive_ready_session_is_not_retried():
     manager = _manager(session=SimpleNamespace(alive=True), state="ready")
     manager.retry_if_offline()
     assert manager._commands.empty()
+
+
+# -- #151 recurrence: a helper displaced by another armed model ---------------
+#
+# 2026-12-12 19:30: Qwen3.6 took helper-a and Qwen4's helper was stood down
+# "stopped". The retry gate only retried "offline", and a stand-down leaves the
+# worker with wanted=False, so no tick could start it either: every Qwen4
+# prompt ran on the host until an operator POSTed retry at 14:15 the next day.
+
+
+def _session(*, alive=True, name="helper-a", stopped=False, replaced=False):
+    client = SimpleNamespace(
+        stopped_by_helper=stopped,
+        replaced_on_helper=replaced,
+        job_count=lambda: 0,
+        out_of_memory=False,
+        stalled=lambda _seconds: False,
+    )
+    return SimpleNamespace(
+        alive=alive,
+        name=name,
+        client=client,
+        last_error="",
+        last_prompt=None,
+        pick_layers=lambda: 24,
+        close=lambda: None,
+        fallbacks=lambda: [],
+    )
+
+
+def _displaced_manager(*, session, node_id="node-displaced"):
+    manager = _manager(session=session, state="stopped")
+    manager.node_id = node_id
+    manager._status = {
+        "state": "stopped",
+        "since": time.time(),
+        "reason": "helper-a is now helping another model",
+        "displaced": True,
+    }
+    return manager
+
+
+def _start_worker(manager, *, healthy_session=None):
+    """Run the real worker loop with only ``_start`` stubbed.
+
+    The stub publishes a live session and reports ready, which is the step an
+    SSH start does; everything after it (the loop, wanted, backoff) is real.
+    """
+    started = []
+    manager.attach = lambda session: None
+    manager._save_speeds = lambda *a, **k: None
+    manager._process = None
+    manager._abort_seq = 0
+
+    def start():
+        started.append(1)
+        session = healthy_session or _session()
+        manager._session = session
+        manager.attach(session)
+        manager._set("ready", node_id=manager.node_id)
+
+    manager._start = start
+    thread = threading.Thread(target=manager._run, daemon=True)
+    thread.start()
+    # close() and running() read the real thread, as in production.
+    manager._thread = thread
+    return started, thread
+
+
+def _wait_state(manager, state, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if manager.status()["state"] == state:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_a_displaced_helper_re_arms_itself_on_a_long_prompt(caplog):
+    """The shape that cost 2,769 requests and 17 hours on 2026-12-12."""
+    manager = _displaced_manager(session=None)
+    started, _ = _start_worker(manager)
+    try:
+        with caplog.at_level("INFO", logger="omlx.prefill_helper.manager"):
+            manager.retry_if_offline()
+            assert _wait_state(manager, "ready")
+        assert started == [1]
+        assert manager.session_alive() is True
+        assert "re-arming on this prompt" in caplog.text
+    finally:
+        manager.close()
+
+
+def test_an_operator_stop_is_not_retried_on_use():
+    """Deliberate stop stays terminal: only an explicit Retry starts it."""
+    manager = _manager(session=None, state="stopped")
+    manager.node_id = "node-operator-stop"
+    manager._status = {
+        "state": "stopped",
+        "since": time.time(),
+        "reason": "Stopped on helper-a",
+    }
+    started, _ = _start_worker(manager)
+    try:
+        manager.retry_if_offline()
+        time.sleep(0.1)
+        assert started == []
+        assert manager.status()["state"] == "stopped"
+    finally:
+        manager.close()
+
+
+def test_a_displaced_helper_waits_for_the_other_model_to_let_go(caplog):
+    """Never steal: the replacement's live session keeps the stop in place."""
+    node = "node-displaced-held"
+    holder = _session(name="helper-a")
+    manager_module._set_holder(node, holder, model="Qwen3.6-27B-4bit")
+    manager = _displaced_manager(session=None, node_id=node)
+    try:
+        with caplog.at_level("INFO", logger="omlx.prefill_helper.manager"):
+            manager.retry_if_offline()
+        assert manager._commands.empty()
+        assert "waiting for Qwen3.6-27B-4bit to let go" in caplog.text
+    finally:
+        manager_module._set_holder(node, None, model="")
+
+
+def test_a_dead_session_under_a_displaced_stop_re_arms(caplog):
+    """The stale branch must not preserve a displaced stop."""
+    manager = _displaced_manager(
+        session=_session(alive=False, stopped=True, replaced=True)
+    )
+    started, _ = _start_worker(manager)
+    try:
+        with caplog.at_level("INFO", logger="omlx.prefill_helper.manager"):
+            manager.retry_if_offline()
+            assert _wait_state(manager, "ready")
+        assert started == [1]
+        assert "that model is gone" in caplog.text
+    finally:
+        manager.close()
+
+
+def test_a_dead_displaced_session_waits_while_the_holder_is_live():
+    """The worker re-checks the holder before re-arming: no takeover."""
+    node = "node-dead-held"
+    holder = _session(name="helper-a")
+    manager_module._set_holder(node, holder, model="Qwen3.6-27B-4bit")
+    displaced = _displaced_manager(
+        session=_session(alive=False, stopped=True, replaced=True), node_id=node
+    )
+    started, _ = _start_worker(displaced)
+    since0 = displaced.status()["since"]
+    try:
+        displaced._commands.put(("retry",))
+        deadline = time.time() + 5.0
+        # The worker must have processed the retry: it re-records the stop.
+        while time.time() < deadline and displaced.status()["since"] <= since0:
+            time.sleep(0.01)
+        status = displaced.status()
+        assert started == []
+        assert status["state"] == "stopped"
+        # Recorded, so a later long prompt may retry once the holder is gone.
+        assert status.get("displaced") is True
+    finally:
+        displaced.close()
+        manager_module._set_holder(node, None, model="")

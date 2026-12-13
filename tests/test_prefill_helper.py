@@ -1240,14 +1240,33 @@ def test_manager_retries_a_lost_helper_but_not_a_stopped_one(tmp_path, monkeypat
     manager.configure("node-1", None)
     time.sleep(0.3)
     assert manager.status()["state"] == "stopped" and len(fake.servers) == 2
-    # Replaced by another model's helper: stays off the same way.
+    # Displaced by another model's helper: stays off while that model holds
+    # the Mac, and re-arms on use once it lets go (#151: 2026-12-12, the
+    # helper stayed down for 17 hours because "stopped" was terminal).
     manager.retry()
     _wait_state(manager, "ready")
     attached[-1].client.stopped_by_helper = True
     attached[-1].client.replaced_on_helper = True
-    attached[-1].client.close()
-    status = _wait_state(manager, "stopped", reason="now helping another model")
-    assert status["reason"] == "M5max is now helping another model"
+    holder = SimpleNamespace(alive=True)
+    manager_module._set_holder("node-1", holder, model="Other-35B")
+    try:
+        attached[-1].client.close()
+        status = _wait_state(manager, "stopped", reason="now helping another model")
+        assert status["reason"] == "M5max is now helping another model"
+        # A long prompt does not steal the Mac from the live holder.
+        before = len(fake.servers)
+        manager.retry_if_offline()
+        time.sleep(0.2)
+        assert manager.status()["state"] == "stopped" and len(fake.servers) == before
+    finally:
+        manager_module._set_holder("node-1", None, model="")
+    # Once the displacing model is gone, a long prompt re-arms this helper.
+    before = len(fake.servers)
+    manager.retry_if_offline()
+    _wait_until(
+        lambda: len(fake.servers) > before, "the displaced helper did not re-arm"
+    )
+    _wait_state(manager, "ready")
     manager.close()
 
 
