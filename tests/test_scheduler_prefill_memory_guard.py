@@ -200,7 +200,9 @@ def test_route_preflight_requests_eviction_before_safety_cap_rejection(monkeypat
     import omlx.scheduler as scheduler_mod
 
     monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 0)
-    monkeypatch.setattr(scheduler_mod, "get_phys_footprint", lambda: 60)
+    # current 50 + raw peak 50 is exactly the abort limit, so admission
+    # passes and the estimator margin is what decides (#118).
+    monkeypatch.setattr(scheduler_mod, "get_phys_footprint", lambda: 50)
 
     eviction = scheduler.preflight_eviction_request(
         num_prompt_tokens=128,
@@ -210,9 +212,12 @@ def test_route_preflight_requests_eviction_before_safety_cap_rejection(monkeypat
     assert eviction is not None
     assert eviction.reason == "prefill_safety_cap"
     assert eviction.request_id == "req-safety"
-    assert eviction.current_bytes == 60
+    assert eviction.current_bytes == 50
+    # The raw peak is still the number the record always reported; the
+    # inflated one is carried beside it rather than replacing it (#118).
     assert eviction.predicted_transient_bytes == 50
-    assert eviction.target_cap_bytes == 90
+    assert eviction.predicted_transient_inflated_bytes == 55
+    assert eviction.target_cap_bytes == 100
     assert eviction.requested_tokens == 4
 
     with pytest.raises(PrefillMemoryExceededError) as exc:
@@ -223,8 +228,8 @@ def test_route_preflight_requests_eviction_before_safety_cap_rejection(monkeypat
 
     assert "preflight safety guard" in str(exc.value)
     assert exc.value.request_id == "req-safety"
-    assert exc.value.estimated_bytes == 110
-    assert exc.value.limit_bytes == 90
+    assert exc.value.estimated_bytes == 105
+    assert exc.value.limit_bytes == 100
 
 
 def test_current_usage_subtracts_shared_hot_cache_bytes_from_phys_side():

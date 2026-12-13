@@ -265,6 +265,12 @@ class _PreflightRejection:
     message: str
     estimated_bytes: int
     limit_bytes: int
+    # The request's own predicted peak (KV + floor-chunk transient) before the
+    # estimator margin inflates it, and after. Both are carried so the
+    # eviction record can report the raw figure an operator reads today next
+    # to the one the guard actually compared (#118).
+    raw_peak_bytes: int = 0
+    inflated_peak_bytes: int = 0
 
 
 @dataclass
@@ -623,6 +629,11 @@ class PrefillEvictionRequest:
     requested_tokens: int
     reason: str
     stale_usage: bool = False
+    # What the safety guard actually compared the abort limit against, when
+    # the reason is the safety cap: the predicted peak inflated by the
+    # estimator margin. ``predicted_transient_bytes`` stays the raw figure
+    # the record has always reported (#118).
+    predicted_transient_inflated_bytes: int | None = None
 
 
 class _PrefillEvictionNeeded(Exception):
@@ -2927,6 +2938,13 @@ class Scheduler:
         self._prefill_safe_zone_ratio: float = 0.80
         self._prefill_min_chunk_tokens: int = 256
         self._prefill_abort_margin: float = self._PREFILL_ABORT_MARGIN
+        # Where that margin came from. ProcessMemoryEnforcer rewrites it per
+        # poll from the active tier and flips this to "tier"; until it does,
+        # every tier runs the class default, and _effective_abort_margin()
+        # says so once instead of letting a silent 0.90 decide memory policy
+        # (#118).
+        self._prefill_abort_margin_source: str = "class-default"
+        self._abort_margin_default_warned: bool = False
         # Prefill Priority (global setting, live-toggled by the admin API):
         # False = "context" (default) — throttle shrinks chunks to fit the
         # largest possible prompt; True = "speed" — never shrink, charge
@@ -5585,6 +5603,46 @@ class Scheduler:
         cap = self._memory_abort_limit_bytes or self._memory_hard_limit_bytes
         return int(cap * self._prefill_abort_margin) if cap > 0 else 0
 
+    def _effective_abort_margin(self) -> float:
+        """Estimator margin on the predicted peak, 0 < margin <= 1.
+
+        This used to scale the abort cap itself; it now inflates the
+        request's predicted peak instead (#118), so a margin below 1 can
+        only make the guard stricter — it can no longer put the safety
+        boundary underneath the admission line.
+
+        Until ProcessMemoryEnforcer propagates the active tier's value,
+        the scheduler holds the class default (0.90) in every tier. That
+        state is warned once, naming the value in force, because a silent
+        default deciding memory policy is what produced the 2026-12-09
+        refusal (#118).
+        """
+        margin = float(
+            getattr(self, "_prefill_abort_margin", self._PREFILL_ABORT_MARGIN)
+        )
+        if not (0.0 < margin <= 1.0):
+            if not self._abort_margin_default_warned:
+                self._abort_margin_default_warned = True
+                logger.warning(
+                    "Prefill safety guard abort margin %.3f is outside "
+                    "(0, 1]; using 1.0 for this scheduler",
+                    margin,
+                )
+            return 1.0
+        if (
+            getattr(self, "_prefill_abort_margin_source", "tier") != "tier"
+            and not self._abort_margin_default_warned
+        ):
+            self._abort_margin_default_warned = True
+            logger.warning(
+                "Prefill safety guard is using the class-default abort "
+                "margin %.2f: the enforcer has not propagated the active "
+                "tier's value yet, so every tier runs at this number until "
+                "it does",
+                margin,
+            )
+        return margin
+
     def _admission_limit_bytes(self) -> int:
         """The line admission estimates must stay under.
 
@@ -5601,8 +5659,14 @@ class Scheduler:
         The chunk sizer and MLX backpressure hold a prefill under hard limit
         x headroom safety, below the watermark. Admission uses that line too,
         or a final KV between the two runs its tail at the floor chunk and
-        aborts in the watermark band. The physical safety cap has its own
-        check in _preflight_safety_rejection.
+        aborts in the watermark band.
+
+        The abort limit is part of the same minimum (#118). It is a
+        different BASE from the hard limit — min(static, metal_cap), which
+        can sit well below the ceiling — so without it admission could
+        admit a request the safety check refuses on the very next line, and
+        every refusal then came from the backstop rather than the rule.
+        One boundary, and the ordering holds by construction.
         """
         hard_limit = self._memory_hard_limit_bytes
         watermark = self._memory_hard_watermark_bytes
@@ -5612,6 +5676,9 @@ class Scheduler:
             if headroom is None:
                 headroom = Scheduler._PREFILL_HEADROOM_SAFETY
             limits.append(int(hard_limit * headroom))
+        abort_limit = self._memory_abort_limit_bytes
+        if abort_limit > 0:
+            limits.append(int(abort_limit))
         return min(limits) if limits else 0
 
     def _hot_cache_limit_factor(self) -> float:
@@ -5700,6 +5767,7 @@ class Scheduler:
         predicted_transient: int,
         requested_tokens: int,
         reason: str,
+        predicted_transient_inflated: int | None = None,
     ) -> None:
         """Pause a request once so EngineCore can evict idle LRU models."""
         request = self.requests.get(request_id)
@@ -5729,6 +5797,11 @@ class Scheduler:
             predicted_transient_bytes=int(predicted_transient),
             requested_tokens=int(requested_tokens),
             reason=reason,
+            predicted_transient_inflated_bytes=(
+                None
+                if predicted_transient_inflated is None
+                else int(predicted_transient_inflated)
+            ),
         )
         logger.info(
             "Request %s needs prefill headroom before throttling "
@@ -14996,6 +15069,12 @@ class Scheduler:
 
         hard_limit = self._admission_limit_bytes()
         peak = est.kv_exact + est.transient
+        # The route path (preflight_or_raise) counts the hot cache the request
+        # will release once admitted; this path let the credit default to 0,
+        # so the same request was priced two ways on the same line (#118).
+        hot_cache_credit = self._releasable_hot_cache_credit(
+            self._cached_prefix_bytes(cached_tokens)
+        )
 
         plan = None
         if self._prefill_width_ladder:
@@ -15043,17 +15122,19 @@ class Scheduler:
                 self, request, plan, current=current
             )
 
-        if est.estimated > hard_limit:
+        if est.estimated - hot_cache_credit > hard_limit:
             # Try LRU eviction first (upstream's predictive-throttle
             # path): if eviction can free enough headroom this raises
             # ``_PrefillEvictionNeeded`` and the request is paused for
             # retry. If eviction can't help (already retried, no idle
             # models), the call is a no-op and we fall through to the
-            # typed rejection.
+            # typed rejection. The target includes the credit the request
+            # brings with it, or eviction is asked for headroom the
+            # admission line would not require.
             self._raise_prefill_eviction_if_available(
                 request_id=request.request_id,
                 current=current,
-                target_cap=hard_limit,
+                target_cap=hard_limit + hot_cache_credit,
                 predicted_transient=peak,
                 requested_tokens=est.floor_chunk,
                 reason="prefill_preflight",
@@ -15069,18 +15150,25 @@ class Scheduler:
                 message=message,
                 estimated_bytes=int(est.estimated),
                 limit_bytes=int(hard_limit),
+                raw_peak_bytes=int(peak),
             )
         safety_rejection = self._preflight_safety_rejection(
             est=est,
             current_usage_bytes=current,
+            hot_cache_credit=hot_cache_credit,
         )
         if safety_rejection is not None:
             self._raise_prefill_eviction_if_available(
                 request_id=request.request_id,
                 current=current,
-                target_cap=safety_rejection.limit_bytes,
-                predicted_transient=max(
-                    0, int(safety_rejection.estimated_bytes) - int(current)
+                # Same target the route path asks for: the abort limit plus
+                # the credit this request releases on admission (#118).
+                target_cap=safety_rejection.limit_bytes + hot_cache_credit,
+                # Raw and inflated are separate fields so the record keeps
+                # reporting the number it always did (#118).
+                predicted_transient=safety_rejection.raw_peak_bytes,
+                predicted_transient_inflated=(
+                    safety_rejection.inflated_peak_bytes
                 ),
                 requested_tokens=est.floor_chunk,
                 reason="prefill_safety_cap",
@@ -15372,8 +15460,9 @@ class Scheduler:
             model_id=getattr(self.config, "model_name", ""),
             current_bytes=int(current),
             target_cap_bytes=int(safety_rejection.limit_bytes + hot_cache_credit),
-            predicted_transient_bytes=max(
-                0, int(safety_rejection.estimated_bytes) - int(current)
+            predicted_transient_bytes=safety_rejection.raw_peak_bytes,
+            predicted_transient_inflated_bytes=(
+                safety_rejection.inflated_peak_bytes
             ),
             requested_tokens=est.floor_chunk,
             reason="prefill_safety_cap",
@@ -15395,14 +15484,23 @@ class Scheduler:
         price the same formula: exact resident KV plus the floor-chunk
         transient bound at the full prompt context length.
         """
-        base_cap, cap, margin = self._prefill_abort_description()
-        if cap <= 0:
+        base_cap = self._memory_abort_limit_bytes or self._memory_hard_limit_bytes
+        if base_cap <= 0:
             return None
+        margin = self._effective_abort_margin()
 
         kv_growth = est.kv_exact
         min_transient = est.transient
-        estimated = int(current_usage_bytes) + kv_growth + min_transient
-        if estimated - hot_cache_credit <= cap:
+        raw_peak = int(kv_growth + min_transient)
+        # The margin belongs to the PREDICTION, not to the wall: the estimate
+        # may be short by (1 - margin), so inflate it and compare against the
+        # abort limit itself. Scaling the cap instead made the safety
+        # boundary depend on a second base and could put it under the
+        # admission line (#118).
+        inflated_peak = int(raw_peak / margin) if margin > 0 else raw_peak
+        credited_current = max(0, int(current_usage_bytes) - int(hot_cache_credit))
+        estimated = credited_current + inflated_peak
+        if estimated <= base_cap:
             return None
 
         binding_str, advice = describe_ceiling_binding(
@@ -15424,22 +15522,31 @@ class Scheduler:
             tail="reduce context length",
             hot_cache=getattr(self, "_memory_hot_cache_reserved_bytes", 0),
         )
+        already_over = (
+            " Usage is already above that limit before this request, so no "
+            "prompt of any size can be admitted until it drains."
+            if credited_current >= base_cap
+            else ""
+        )
         message = (
             "Prefill context too large for available memory "
             f"(preflight safety guard, kv_len={est.kv_len}, "
             f"min_chunk={est.floor_chunk}): predicted peak would require "
             f"~{format_bytes(estimated)} "
-            f"(current {format_bytes(current_usage_bytes)} + "
+            f"(current {format_bytes(credited_current)} + "
             f"KV {format_bytes(kv_growth)} + "
-            f"min-chunk transient {format_bytes(min_transient)}) "
-            f"but prefill safety cap is {format_bytes(cap)} "
-            f"({round(margin * 100)}% of {binding_str} ceiling "
-            f"{format_bytes(base_cap)}). {advice}."
+            f"min-chunk transient {format_bytes(min_transient)} inflated to "
+            f"{format_bytes(inflated_peak)} by the "
+            f"{round(margin * 100)}% estimator margin) "
+            f"but the prefill abort limit is {format_bytes(base_cap)} "
+            f"({binding_str} ceiling).{already_over} {advice}."
         )
         return _PreflightRejection(
             message=message,
             estimated_bytes=estimated,
-            limit_bytes=int(cap),
+            limit_bytes=int(base_cap),
+            raw_peak_bytes=raw_peak,
+            inflated_peak_bytes=inflated_peak,
         )
 
     def _schedule_waiting(

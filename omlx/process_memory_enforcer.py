@@ -1565,6 +1565,9 @@ class ProcessMemoryEnforcer:
             scheduler._memory_hard_watermark_bytes = hard_watermark
             scheduler._memory_abort_limit_bytes = scheduler_abort_limit
             scheduler._prefill_abort_margin = self._get_prefill_abort_margin()
+            # Marks the margin as the active tier's, so the scheduler stops
+            # warning that it is running the class default (#118).
+            scheduler._prefill_abort_margin_source = "tier"
             # Propagate the component ceilings too so the rejection
             # message in ``_preflight_memory_check`` can name the binding
             # constraint and steer the user toward the right remedy
