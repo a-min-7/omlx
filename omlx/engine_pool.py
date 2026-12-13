@@ -2867,7 +2867,7 @@ class EnginePool:
         noted.add(model_id)
         logger.info(
             "Override x-omlx-allow-helper-steal was sent for %s but %s; "
-            "the load proceeds as it would have",
+            "the helper gate would not have refused this load",
             model_id,
             why,
         )
