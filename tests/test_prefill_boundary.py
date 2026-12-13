@@ -289,6 +289,32 @@ def test_the_safety_check_uses_the_unscaled_abort_limit(monkeypatch):
     assert rejection.estimated_bytes == 60 + 51
 
 
+def test_the_refusal_names_the_credit_it_subtracted(monkeypatch):
+    """An operator reading the 400 can reconcile it with the process's memory.
+
+    The compared figure is current minus the credit; calling it "current"
+    would send them to ``ps`` for a number that is not there (t4, #118).
+    """
+    import omlx.scheduler as scheduler_mod
+
+    scheduler = _make_scheduler()
+    scheduler._memory_hard_limit_bytes = 1_000
+    scheduler._memory_abort_limit_bytes = 100
+    _price(scheduler)
+    scheduler._releasable_hot_cache_credit = MagicMock(return_value=40)
+
+    # 88 - 40 + 55 is over the 100 limit; 88 + 50 - 40 is under it.
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 0)
+    monkeypatch.setattr(scheduler_mod, "get_phys_footprint", lambda: 88)
+
+    with pytest.raises(PrefillMemoryExceededError) as exc:
+        scheduler.preflight_or_raise(num_prompt_tokens=128, request_id="credit-msg")
+
+    message = str(exc.value)
+    assert "current 88 B, less a 40 B hot-cache credit" in message
+    assert "the prefill abort limit is 100 B" in message
+
+
 def test_a_paused_request_sees_the_same_credit_both_ways(monkeypatch):
     """Eviction asked for by one path is not headroom the other ignores."""
     import omlx.scheduler as scheduler_mod

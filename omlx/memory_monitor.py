@@ -2428,10 +2428,13 @@ def raise_if_prefill_exceeds(
     """Raise ``PrefillMemoryExceededError`` if a prompt's prefill peak would
     push memory past ``hard_limit_bytes``.
 
-    The shared front-door guard, taking token counts + watermarks directly so
-    a guard without a ``Scheduler`` (the cluster rank guard) enforces with
-    the same math ``Scheduler.preflight_or_raise`` uses. No-op when the guard is
-    disabled, no limit is set, the monitor is missing, or the request fits.
+    The shared front-door guard for callers without a ``Scheduler`` (the
+    cluster rank guard). It prices ``current + peak`` against the ceiling the
+    caller passes: it has no hot-cache credit and no abort limit, so it does
+    NOT share the scheduler's unified boundary (#118) and a refusal here means
+    something stricter and coarser than the local preflight's. No-op when the
+    guard is disabled, no limit is set, the monitor is missing, or the request
+    fits.
     The caller supplies ``current_usage_bytes`` so HTTP/event-loop preflight
     paths can use cached executor telemetry plus physical footprint without
     calling MLX directly. Maps to HTTP 400 via the server's

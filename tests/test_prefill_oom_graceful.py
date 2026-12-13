@@ -436,7 +436,7 @@ def test_guard_raises_clean_error_when_even_floor_cannot_fit():
         _guard_call(ns, 256, kv_len=122_000)
     assert "too large for available memory" in str(exc.value)
     assert "Memory limit exceeded" not in str(exc.value)  # → fails fast, no requeue
-    assert "prefill safety cap" in str(exc.value)
+    assert "pre-chunk safety cap" in str(exc.value)
     assert "90% of effective ceiling 42.0GB" in str(exc.value)
     # The abort has to leave the user a knob, and it must point up the tier
     # ladder — "lower memory_guard_tier" shrinks the ceiling that just

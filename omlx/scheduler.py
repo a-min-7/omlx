@@ -277,7 +277,7 @@ class _PreflightRejection:
 class _AdmissionEstimate:
     """Single deterministic admission estimate shared by every preflight
     path: ``current + kv_exact + transient`` is compared against both the
-    dynamic hard limit and the prefill safety cap. ``kv_exact`` is the
+    dynamic hard limit and the pre-chunk safety cap. ``kv_exact`` is the
     exact-shape resident KV (full + window-capped rotating + fixed state),
     ``transient`` the floor-chunk charge including the session's observed
     max chunk transient."""
@@ -2945,6 +2945,7 @@ class Scheduler:
         # (#118).
         self._prefill_abort_margin_source: str = "class-default"
         self._abort_margin_default_warned: bool = False
+        self._abort_margin_out_of_range_warned: bool = False
         # Prefill Priority (global setting, live-toggled by the admin API):
         # False = "context" (default) — throttle shrinks chunks to fit the
         # largest possible prompt; True = "speed" — never shrink, charge
@@ -5621,8 +5622,8 @@ class Scheduler:
             getattr(self, "_prefill_abort_margin", self._PREFILL_ABORT_MARGIN)
         )
         if not (0.0 < margin <= 1.0):
-            if not self._abort_margin_default_warned:
-                self._abort_margin_default_warned = True
+            if not self._abort_margin_out_of_range_warned:
+                self._abort_margin_out_of_range_warned = True
                 logger.warning(
                     "Prefill safety guard abort margin %.3f is outside "
                     "(0, 1]; using 1.0 for this scheduler",
@@ -5886,7 +5887,7 @@ class Scheduler:
             if not probe:
                 logger.warning(
                     "[guard:%s] context too large at progress=%d kv_len=%d: "
-                    "%.2fGB + min-chunk transient exceeds prefill safety cap "
+                    "%.2fGB + min-chunk transient exceeds pre-chunk safety cap "
                     "%.2fGB (%d%% of effective ceiling %.2fGB)",
                     loop_label,
                     progress,
@@ -5944,7 +5945,7 @@ class Scheduler:
             message = (
                 "Prefill context too large for available memory "
                 f"(pre-chunk guard at {progress} tokens, kv_len={kv_len}): "
-                "predicted peak would exceed prefill safety cap "
+                "predicted peak would exceed pre-chunk safety cap "
                 f"{cap / 1024**3:.1f}GB "
                 f"({round(margin * 100)}% of {binding_str} ceiling "
                 f"{base_cap / 1024**3:.1f}GB). {advice}."
@@ -6131,7 +6132,7 @@ class Scheduler:
         predictor = "measured" if per_token > 0 else "none"
 
         # Keep each chunk's predicted peak under the LOWER of the dynamic
-        # throttle target and the prefill safety cap, so the peak can never
+        # throttle target and the pre-chunk safety cap, so the peak can never
         # reach the Metal wall (the uncatchable async OOM).
         target = Scheduler._prefill_peak_target(self)
         soft_watermark = int(soft_base * self._prefill_safe_zone_ratio)
@@ -15162,7 +15163,11 @@ class Scheduler:
                 request_id=request.request_id,
                 current=current,
                 # Same target the route path asks for: the abort limit plus
-                # the credit this request releases on admission (#118).
+                # the credit this request releases on admission (#118). The
+                # credit makes the eviction EASIER to satisfy — it frees less
+                # than a target without it would — which is only right because
+                # the same number decides both gates; there is no second check
+                # behind this one.
                 target_cap=safety_rejection.limit_bytes + hot_cache_credit,
                 # Raw and inflated are separate fields so the record keeps
                 # reporting the number it always did (#118).
@@ -15382,7 +15387,7 @@ class Scheduler:
             return
 
         logger.warning(
-            "Preflight safety-cap rejected (%d tokens, cached=%d, "
+            "Preflight abort-limit rejected (%d tokens, cached=%d, "
             "request_id=%s): %s",
             num_prompt_tokens,
             cached_tokens,
@@ -15522,6 +15527,12 @@ class Scheduler:
             tail="reduce context length",
             hot_cache=getattr(self, "_memory_hot_cache_reserved_bytes", 0),
         )
+        credited_phrase = (
+            f"current {format_bytes(current_usage_bytes)}, less a "
+            f"{format_bytes(hot_cache_credit)} hot-cache credit"
+            if hot_cache_credit > 0
+            else f"current {format_bytes(current_usage_bytes)}"
+        )
         already_over = (
             " Usage is already above that limit before this request, so no "
             "prompt of any size can be admitted until it drains."
@@ -15533,7 +15544,7 @@ class Scheduler:
             f"(preflight safety guard, kv_len={est.kv_len}, "
             f"min_chunk={est.floor_chunk}): predicted peak would require "
             f"~{format_bytes(estimated)} "
-            f"(current {format_bytes(credited_current)} + "
+            f"({credited_phrase} + "
             f"KV {format_bytes(kv_growth)} + "
             f"min-chunk transient {format_bytes(min_transient)} inflated to "
             f"{format_bytes(inflated_peak)} by the "
