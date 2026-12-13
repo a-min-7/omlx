@@ -2033,7 +2033,9 @@ class EnginePool:
                 if local_only or not (
                     isinstance(failed_reason, str) and failed_reason.strip()
                 ):
-                    self._raise_if_reload_busy(entry, "activate distributed cluster")
+                    self._raise_if_reload_busy(
+                        entry, "activate distributed cluster", count=False
+                    )
             pending_task = self._pending_unload_tasks.pop(model_id, None)
             if pending_task is not None and not pending_task.done():
                 pending_task.cancel()
@@ -2280,27 +2282,38 @@ class EnginePool:
 
         The one place a refusal is counted, so the counter cannot drift from
         the raise sites and a new refusal inside ``get_engine`` cannot be added
-        without passing through here. Counting happens before the raise, with
-        no lock of the pool held: the increments are the stats object's own.
+        without passing through here.
+
+        It takes the stats object's lock, a plain ``threading.Lock`` held
+        across dict operations only — never I/O, never an ``await``. That is
+        the whole reason a blocking acquire is safe here, inside async code:
+        if that lock ever wraps anything slow, this call becomes an event-loop
+        stall in the admission path, and it will read as "admission got slow"
+        rather than as someone changing the stats lock.
+
+        The number means "admissions the pool decided to refuse", not "507s a
+        client received": a client that disconnects between the decision and
+        the response still counted, and a retried 507 counts again.
         """
         self.concurrency.rejected(model_id)
         raise error
 
     def _raise_if_reload_busy(
-        self, entry: EngineEntry, operation: str, *, count: bool = False
+        self, entry: EngineEntry, operation: str, *, count: bool = True
     ) -> None:
-        """Refuse a reload while the model is busy; counted when it is admission.
+        """Refuse a reload while the model is busy; counted unless told not to.
 
-        Callers inside ``get_engine`` pass ``count=True``; the distributed
-        cluster activation path does not, because it is an admin action, not a
-        request this server refused to admit (#179).
+        Counted by default: the admission callers are the common case, and a
+        future admission caller that forgot an opt-in flag would undercount
+        silently — the fail-open direction. The one admin caller, distributed
+        cluster activation, says ``count=False`` explicitly, where a reviewer
+        can see it and ask why (#179).
         """
         if self._entry_is_busy(entry):
+            error = ModelBusyError(entry.model_id, operation)
             if count:
-                self._refuse_admission(
-                    entry.model_id, ModelBusyError(entry.model_id, operation)
-                )
-            raise ModelBusyError(entry.model_id, operation)
+                self._refuse_admission(entry.model_id, error)
+            raise error
 
     @staticmethod
     def _engine_has_usable_tokenizer(engine: object) -> bool:
@@ -3282,7 +3295,6 @@ class EnginePool:
                     self._raise_if_reload_busy(
                         entry,
                         "reload runtime settings variant",
-                        count=True,
                     )
                     logger.info(
                         "Runtime settings variant changed for %s; "
@@ -3297,7 +3309,7 @@ class EnginePool:
                     and force_lm
                     and isinstance(entry.engine, VLMBatchedEngine)
                 ):
-                    self._raise_if_reload_busy(entry, "reload as LM", count=True)
+                    self._raise_if_reload_busy(entry, "reload as LM")
                     logger.info(
                         f"Unloading VLM engine for {model_id} "
                         f"(force_lm=True, reloading as LM)"

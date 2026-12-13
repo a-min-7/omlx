@@ -236,3 +236,68 @@ class TestPoolRefusalsAreCounted:
         models = pool.concurrency_stats()["models"]
         assert models["model-b"]["requests_rejected"] == 1
         assert models["model-a"]["requests_rejected"] == 0
+
+    def test_a_busy_reload_as_lm_counts_one(self, two_models):
+        """t4's F1: the site, not only the type. Without the call site's
+        count the counter silently under-reports a 507 that happened."""
+        from omlx.engine_pool import VLMBatchedEngine
+        from omlx.exceptions import ModelBusyError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(two_models))
+        _lease(pool, "model-a")  # in_use = 1: the reload is refused as busy
+        pool._entries["model-a"].engine = MagicMock(spec=VLMBatchedEngine)
+
+        with pytest.raises(ModelBusyError):
+            asyncio.run(pool.get_engine("model-a", force_lm=True))
+
+        assert pool.concurrency_stats()["models"]["model-a"]["requests_rejected"] == 1
+
+    def test_a_busy_runtime_settings_reload_counts_one(self, two_models):
+        from omlx.exceptions import ModelBusyError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(two_models))
+        _lease(pool, "model-a")
+        entry = pool._entries["model-a"]
+        pool._engine_runtime_signature = lambda model_id, settings: "sig-new"
+        entry.runtime_settings_signature = "sig-old"
+
+        with pytest.raises(ModelBusyError):
+            asyncio.run(pool.get_engine("model-a", runtime_settings=object()))
+
+        assert pool.concurrency_stats()["models"]["model-a"]["requests_rejected"] == 1
+
+    def test_a_draft_attach_refusal_counts_one(self, two_models):
+        import omlx.engine_pool as engine_pool_mod
+        from omlx.exceptions import ModelBusyError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(two_models))
+        _lease(pool, "model-a")
+        entry = pool._entries["model-a"]
+
+        def swap_engine(engine, draft):
+            # The engine changed under the attach: the refusal this covers.
+            entry.engine = object()
+
+        with patch.object(engine_pool_mod, "attach_specprefill_draft", swap_engine):
+            with pytest.raises(ModelBusyError):
+                asyncio.run(pool._attach_specprefill_draft(entry, "/draft"))
+
+        assert pool.concurrency_stats()["models"]["model-a"]["requests_rejected"] == 1
+
+    def test_an_admin_reload_busy_is_not_counted(self, two_models):
+        """The one admin caller opts out: cluster activation is not a refused
+        admission, and a future reader must be able to see the choice."""
+        from omlx.exceptions import ModelBusyError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(two_models))
+        _lease(pool, "model-a")
+        entry = pool._entries["model-a"]
+
+        with pytest.raises(ModelBusyError):
+            pool._raise_if_reload_busy(entry, "activate distributed cluster", count=False)
+
+        assert pool.concurrency_stats()["models"]["model-a"]["requests_rejected"] == 0
