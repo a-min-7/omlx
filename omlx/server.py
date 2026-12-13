@@ -260,6 +260,10 @@ from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.grammar import compile_answer_grammar
 from .patches.specprefill import DEFAULT_KEEP_RATE, DEFAULT_THRESHOLD
 from .prefill_helper.routes import router as prefill_helper_router
+from .prefill_helper.override import (
+    HELPER_STEAL_HEADER,
+    allow_helper_steal,
+)
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
@@ -4287,8 +4291,18 @@ async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
 
 
 @app.post("/v1/models/{model_id}/load")
-async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
-    """Load a discovered model into memory. Blocks until loading completes."""
+async def load_model_public(
+    model_id: str,
+    request: FastAPIRequest,
+    _: bool = Depends(verify_api_key),
+):
+    """Load a discovered model into memory. Blocks until loading completes.
+
+    A deliberate swap sends ``x-omlx-allow-helper-steal: 1`` to override the
+    #177 shared-helper gate; the preemption is logged and counted (#183).
+    Nothing else about this load changes, and the header never softens the
+    memory, too-large or busy refusals.
+    """
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
@@ -4303,8 +4317,14 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
             "headroom": getattr(entry, "load_headroom", None),
         }
 
+    allow_steal = allow_helper_steal(
+        request.headers.get(HELPER_STEAL_HEADER)
+    )
+
     try:
-        await _server_state.engine_pool.get_engine(model_id)
+        await _server_state.engine_pool.get_engine(
+            model_id, allow_helper_steal=allow_steal
+        )
     except ModelNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except ModelTooLargeError as e:

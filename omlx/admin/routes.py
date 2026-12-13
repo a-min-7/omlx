@@ -113,6 +113,7 @@ from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.k2_horizon import REASONING_EFFORTS
 from ..patches.moe_offload_compat import moe_offload_compatibility
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
+from ..prefill_helper.override import HELPER_STEAL_HEADER, allow_helper_steal
 from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.manager import release_helper as release_prefill_helper
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
@@ -3043,9 +3044,14 @@ async def _require_admin_or_bearer(request: Request) -> bool:
 @router.post("/api/models/{model_id}/load")
 async def load_model(
     model_id: str,
+    request: Request,
     is_admin: bool = Depends(_require_admin_or_bearer),
 ):
-    """Manually load a model into memory."""
+    """Manually load a model into memory.
+
+    A deliberate swap sends ``x-omlx-allow-helper-steal: 1`` to override the
+    #177 shared-helper gate; the preemption is logged and counted (#183).
+    """
     engine_pool = _get_engine_pool()
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
@@ -3065,8 +3071,10 @@ async def load_model(
             status_code=409, detail=f"Model is already loading: {model_id}"
         )
 
+    allow_steal = allow_helper_steal(request.headers.get(HELPER_STEAL_HEADER))
+
     try:
-        await engine_pool.get_engine(model_id)
+        await engine_pool.get_engine(model_id, allow_helper_steal=allow_steal)
     except ModelNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except (ModelTooLargeError, InsufficientMemoryError) as e:

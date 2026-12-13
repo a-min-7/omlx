@@ -2780,7 +2780,9 @@ class EnginePool:
                 }
         return None
 
-    def _raise_if_load_would_steal_helper(self, model_id: str) -> None:
+    def _raise_if_load_would_steal_helper(
+        self, model_id: str, *, allow: bool = False
+    ) -> None:
         """Refuse a caller-requested load that would take a shared helper node.
 
         Two models armed to the same helper node share one accelerator
@@ -2790,14 +2792,45 @@ class EnginePool:
         and mapped to HTTP 507 like the admission path, with a retry hint: the
         live prefill keeps the helper and completes, and the retry is
         admitted once it has.
+
+        ``allow`` is the caller's explicit override for a deliberate swap
+        (#183): the preemption is logged as a preemption and counted, never
+        silent, and the load proceeds on the existing fallback path. It is
+        the only thing that flag loosens — the memory, too-large and busy
+        refusals are checked elsewhere and are untouched.
         """
         node_id = self._prefill_helper_node(model_id)
         if not node_id:
+            if allow:
+                self._note_pointless_override(model_id, "no helper node is armed")
             return
         busy = self._live_helper_prefill_on_node(node_id, model_id)
         if busy is None:
+            if allow:
+                self._note_pointless_override(
+                    model_id, "nothing would have been refused on this node"
+                )
             return
         serving_model, live = busy
+        if allow:
+            # #183: the caller asked for this, and the capacity signal stays
+            # honest — the pool's refusal happened even though a human
+            # overruled it, so both counters move and CCR is not blinded at
+            # the one moment the box was full.
+            self.concurrency.rejected(model_id)
+            self.concurrency.overridden(model_id)
+            logger.warning(
+                "Preempting the shared prefill helper: a caller override "
+                "loaded %s on node %s, which was serving %s's live prefill "
+                "(request %s, %s tokens); that request falls back to this Mac "
+                "mid-prefill",
+                model_id,
+                node_id,
+                serving_model,
+                live.get("request_id"),
+                live.get("prompt_tokens"),
+            )
+            return
         logger.warning(
             "Refusing the caller-requested load of %s: helper node %s is "
             "serving %s's live prefill (request %s, %s tokens); the load "
@@ -2818,6 +2851,25 @@ class EnginePool:
                 prompt_tokens=live.get("prompt_tokens"),
                 state_unknown=bool(live.get("jobs_unknown")),
             ),
+        )
+
+    def _note_pointless_override(self, model_id: str, why: str) -> None:
+        """Say once per model that the override header did nothing (#183).
+
+        An operator pointing the flag at a free node has a wrong mental model
+        worth seeing; a retry loop must not turn that into spam.
+        """
+        noted = getattr(self, "_steal_override_noted", None)
+        if noted is None:
+            noted = self._steal_override_noted = set()
+        if model_id in noted:
+            return
+        noted.add(model_id)
+        logger.info(
+            "Override x-omlx-allow-helper-steal was sent for %s but %s; "
+            "the load proceeds as it would have",
+            model_id,
+            why,
         )
 
     def _log_arming(self, model_id: str) -> None:
@@ -3180,6 +3232,7 @@ class EnginePool:
         _lease: bool = False,
         runtime_settings: object | None = None,
         _internal_warmup: bool = False,
+        allow_helper_steal: bool = False,
     ) -> (
         BaseEngine
         | EmbeddingEngine
@@ -3206,6 +3259,12 @@ class EnginePool:
                 load. When its engine-construction signature differs from the
                 currently loaded engine, the old engine is unloaded and the new
                 variant is loaded without mutating persisted model settings.
+            allow_helper_steal: True only when a caller sent the explicit
+                ``x-omlx-allow-helper-steal: 1`` override for a deliberate
+                model swap (#183). It loosens the shared-helper gate alone —
+                a load that would take the helper from a live prefill is
+                admitted, and the preemption is logged and counted — and it
+                never bypasses the memory, too-large or busy refusals.
             _internal_warmup: True only for the startup pinned-model preload.
                 Every other load is gated by default: one of a model armed to
                 a helper node that is serving another model's live
@@ -3340,7 +3399,9 @@ class EnginePool:
             # opts out. Checked before any eviction: the refusal leaves the
             # serving model and its request exactly as they were.
             if not _internal_warmup:
-                self._raise_if_load_would_steal_helper(model_id)
+                self._raise_if_load_would_steal_helper(
+                    model_id, allow=allow_helper_steal
+                )
 
             # Pre-load admission against the memory ceiling from the
             # process memory enforcer (min of static and dynamic). Try

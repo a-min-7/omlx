@@ -7,6 +7,7 @@ fit, is busy, or disappeared.
 """
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -27,6 +28,11 @@ from omlx.exceptions import (
 )
 
 
+def _request(headers=None):
+    """A minimal Request: the load routes read one header off it (#183)."""
+    return SimpleNamespace(headers=headers or {})
+
+
 class _Pool:
     def __init__(self, error):
         self._error = error
@@ -37,7 +43,7 @@ class _Pool:
         entry.is_loading = False
         return entry
 
-    async def get_engine(self, model_id):
+    async def get_engine(self, model_id, allow_helper_steal=False):
         raise self._error
 
 
@@ -45,7 +51,7 @@ def _load(pool):
     originals = admin_routes._get_engine_pool
     admin_routes._get_engine_pool = lambda: pool
     try:
-        return asyncio.run(admin_routes.load_model("m", is_admin=True))
+        return asyncio.run(admin_routes.load_model("m", _request(), is_admin=True))
     finally:
         admin_routes._get_engine_pool = originals
 
@@ -104,13 +110,61 @@ def test_load_is_refused_while_unload_is_pending(route):
     with pytest.raises(HTTPException) as excinfo:
         if route == "admin":
             with patch.object(admin_routes, "_get_engine_pool", lambda: pool):
-                asyncio.run(admin_routes.load_model("m", is_admin=True))
+                asyncio.run(admin_routes.load_model("m", _request(), is_admin=True))
         else:
             with patch.object(omlx.server._server_state, "engine_pool", pool):
-                asyncio.run(omlx.server.load_model_public("m", _=True))
+                asyncio.run(omlx.server.load_model_public("m", _request(), _=True))
 
     assert excinfo.value.status_code == 409
     assert excinfo.value.detail == (
         "Model 'm' is busy; cannot start work while unload is pending until "
         "active requests finish or are aborted"
     )
+
+
+class _RecordingPool:
+    """A pool that records what the route passes to get_engine."""
+
+    def __init__(self):
+        self.calls = []
+
+    def get_entry(self, model_id):
+        entry = type("E", (), {})()
+        entry.engine = None
+        entry.is_loading = False
+        entry.pending_unload_reason = None
+        return entry
+
+    async def get_engine(self, model_id, allow_helper_steal=False):
+        self.calls.append((model_id, allow_helper_steal))
+
+
+@pytest.mark.parametrize(
+    "header, expected",
+    [
+        ("1", True),
+        ("0", False),
+        ("true", False),
+        ("1 ", False),
+        (None, False),
+    ],
+)
+def test_the_load_routes_pass_the_override_header_through(header, expected):
+    """#183: the header is the only switch, and it reaches the pool verbatim.
+
+    Pinned at the HTTP boundary for both load routes, because the pool's own
+    test cannot see whether a route reads the header at all.
+    """
+    headers = {} if header is None else {"x-omlx-allow-helper-steal": header}
+
+    admin_pool = _RecordingPool()
+    with patch.object(admin_routes, "_get_engine_pool", lambda: admin_pool):
+        asyncio.run(
+            admin_routes.load_model("m", _request(headers), is_admin=True)
+        )
+    assert admin_pool.calls == [("m", expected)]
+
+    public_pool = _RecordingPool()
+    with patch.object(omlx.server._server_state, "engine_pool", public_pool):
+        asyncio.run(omlx.server.load_model_public("m", _request(headers), _=True))
+    assert public_pool.calls == [("m", expected)]

@@ -55,6 +55,7 @@ class TestConcurrencyStats:
             "peak_in_flight": 2,
             "requests_served": 1,
             "requests_rejected": 0,
+            "requests_overridden": 0,
         }
         assert isinstance(block["since"], int)
 
@@ -71,6 +72,7 @@ class TestConcurrencyStats:
             "peak_in_flight": 0,
             "requests_served": 0,
             "requests_rejected": 0,
+            "requests_overridden": 0,
         }
         assert block["models"]["c"]["peak_in_flight"] == 0
         assert sorted(block["models"]) == ["a", "b", "c"]
@@ -91,6 +93,7 @@ class TestPoolConcurrency:
             "peak_in_flight": 2,
             "requests_served": 0,
             "requests_rejected": 0,
+            "requests_overridden": 0,
         }
 
         asyncio.run(pool.release_engine("model-a"))
@@ -102,6 +105,7 @@ class TestPoolConcurrency:
             "peak_in_flight": 2,
             "requests_served": 2,
             "requests_rejected": 0,
+            "requests_overridden": 0,
         }
 
     def test_counters_survive_an_unload(self, two_models):
@@ -132,6 +136,7 @@ class TestRequestsRejectedCounter:
             "peak_in_flight": 0,
             "requests_served": 0,
             "requests_rejected": 1,
+            "requests_overridden": 0,
         }
 
     def test_the_counter_is_per_model_and_additive(self):

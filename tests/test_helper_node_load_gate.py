@@ -275,3 +275,106 @@ class TestSharedHelperNodeLoadGate:
         _engine, mock_engine = _load(pool, "model-b")
 
         assert pool.get_entry("model-b").engine is mock_engine
+
+
+# -- #183: the explicit, logged override for a deliberate swap ----------------
+
+
+class TestHelperStealOverride:
+    def test_the_header_admits_and_both_counters_move(self, two_models, tracker, caplog):
+        pool, serving = _pool_with_serving_model(two_models)
+        _start_helper_prefill(tracker)
+
+        with caplog.at_level("WARNING", logger="omlx.engine_pool"):
+            _engine, mock_engine = _load(
+                pool, "model-b", allow_helper_steal=True
+            )
+
+        assert pool.get_entry("model-b").engine is mock_engine
+        # The preemption is attributable: it names the request it took the
+        # accelerator from, so "loud" is testable rather than asserted.
+        assert "Preempting the shared prefill helper" in caplog.text
+        assert REQUEST in caplog.text
+        assert str(TOKENS) in caplog.text
+        assert "model-a" in caplog.text
+        # The capacity signal stays honest: the refusal happened, an operator
+        # overruled it, and the two counters say so.
+        block = pool.concurrency_stats()["models"]["model-b"]
+        assert block["requests_rejected"] == 1
+        assert block["requests_overridden"] == 1
+        # The serving request is untouched by the gate itself: it is the load,
+        # not the tracker, that preempts, and the fallback path is the
+        # scheduler's existing one.
+        assert tracker.get(REQUEST) is not None
+        assert serving.engine is not None
+
+    @pytest.mark.parametrize("value", [None, "0", "true", "1 ", "TRUE"])
+    def test_anything_else_keeps_the_refusal(self, two_models, tracker, value):
+        from omlx.prefill_helper.override import allow_helper_steal
+
+        pool, _serving = _pool_with_serving_model(two_models)
+        _start_helper_prefill(tracker)
+
+        assert allow_helper_steal(value) is False
+        with pytest.raises(HelperPrefillBusyError):
+            _load(pool, "model-b", allow_helper_steal=allow_helper_steal(value))
+
+        block = pool.concurrency_stats()["models"]["model-b"]
+        assert block["requests_rejected"] == 1  # a refusal is a refusal (#179)
+        assert block["requests_overridden"] == 0
+
+    def test_the_flag_is_per_request(self, two_models, tracker):
+        """A preceding override does not leave the gate open."""
+        pool, _serving = _pool_with_serving_model(two_models)
+        _start_helper_prefill(tracker)
+        _load(pool, "model-b", allow_helper_steal=True)
+        asyncio.run(pool._unload_engine("model-b"))
+
+        # A live prefill again, the same load, no flag this time: refused.
+        _start_helper_prefill(tracker)
+        with pytest.raises(HelperPrefillBusyError):
+            _load(pool, "model-b", allow_helper_steal=False)
+
+    def test_the_override_does_not_bypass_the_memory_refusals(self, two_models, tracker):
+        """It loosens the helper gate alone."""
+        from omlx.exceptions import ModelTooLargeError
+
+        pool = _make_pool(ceiling=1)
+        pool.discover_models(str(two_models))
+        pool._settings_manager = SimpleNamespace(
+            get_settings=lambda model_id: SimpleNamespace(
+                prefill_helper_node_id=SHARED_NODE
+            )
+        )
+        _start_helper_prefill(tracker)
+
+        with (
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        ):
+            with pytest.raises(ModelTooLargeError):
+                asyncio.run(pool.get_engine("model-b", allow_helper_steal=True))
+
+        block = pool.concurrency_stats()["models"]["model-b"]
+        assert block["requests_rejected"] == 1
+        assert block["requests_overridden"] == 0
+
+    def test_a_pointless_override_is_noted_once(self, two_models, tracker, caplog):
+        """An operator pointing the flag at a free node should see it — once."""
+        pool, _serving = _pool_with_serving_model(two_models)
+
+        with caplog.at_level("INFO", logger="omlx.engine_pool"):
+            _load(pool, "model-b", allow_helper_steal=True)
+            _load(pool, "model-a", allow_helper_steal=True)
+
+        assert caplog.text.count("was sent for model-b") == 1
+        block = pool.concurrency_stats()["models"]["model-b"]
+        assert block["requests_rejected"] == 0
+        assert block["requests_overridden"] == 0
+
+    def test_the_header_value_is_the_only_switch(self):
+        from omlx.prefill_helper.override import allow_helper_steal
+
+        assert allow_helper_steal("1") is True
+        for value in (None, "", "0", "true", "1 ", " 1", "TRUE", "yes", "on"):
+            assert allow_helper_steal(value) is False

@@ -11,7 +11,14 @@ served total are counters here, and neither can drift from the lease.
 
 ``requests_rejected`` (#179) is the other direction: admissions this server
 refused, counted at the pool's typed refusals only (too large, insufficient
-memory, busy, the #177 shared-helper gate). It cannot ride the lease — a
+memory, busy, the #177 shared-helper gate).
+
+``requests_overridden`` (#183) is a subset of ``requests_rejected``, not a
+parallel tally: an overridden load was refused by the pool and then forced
+through by an explicit caller override, so it counts in both. That keeps the
+capacity signal honest — the box really was full — while letting a reader
+separate "refused, nobody forced it" from "refused, an operator forced it".
+ It cannot ride the lease — a
 refusal never takes one — so it is its own counter, incremented where the
 pool raises. Pre-pool rejections (404, 422, auth) are not counted: they never
 reached admission. A refusal for a model that is not loaded creates the
@@ -38,6 +45,7 @@ class ConcurrencyStats:
         self._peak: Dict[str, int] = {}
         self._served: Dict[str, int] = {}
         self._rejected: dict[str, int] = {}
+        self._overridden: dict[str, int] = {}
         self.since = int(time.time())
 
     def acquired(self, model_id: str, in_flight: int) -> None:
@@ -57,6 +65,15 @@ class ConcurrencyStats:
         with self._lock:
             self._rejected[model_id] = self._rejected.get(model_id, 0) + 1
 
+    def overridden(self, model_id: str) -> None:
+        """Record a refusal a caller forced through (#183).
+
+        Always paired with ``rejected``: the decision happened, and this says
+        someone overruled it.
+        """
+        with self._lock:
+            self._overridden[model_id] = self._overridden.get(model_id, 0) + 1
+
     def snapshot(
         self,
         in_flight: Mapping[str, int],
@@ -65,7 +82,7 @@ class ConcurrencyStats:
         """The /health ``concurrency`` block.
 
         Every model that is loaded, has ever been leased, has ever been
-        refused, or has a live count appears with all four integers. Counters survive an unload, so a
+        refused, or has a live count appears with all five integers. Counters survive an unload, so a
         model's ``requests_served`` is its total since the process started.
 
         ``requests_served`` counts every lease released -- completion,
@@ -85,10 +102,12 @@ class ConcurrencyStats:
             peak = dict(self._peak)
             served = dict(self._served)
             rejected = dict(self._rejected)
+            overridden = dict(self._overridden)
         model_ids = sorted(
             set(peak)
             | set(served)
             | set(rejected)
+            | set(overridden)
             | set(in_flight)
             | set(extra_model_ids)
         )
@@ -98,6 +117,7 @@ class ConcurrencyStats:
                 "peak_in_flight": int(peak.get(model_id, 0)),
                 "requests_served": int(served.get(model_id, 0)),
                 "requests_rejected": int(rejected.get(model_id, 0)),
+                "requests_overridden": int(overridden.get(model_id, 0)),
             }
             for model_id in model_ids
         }
