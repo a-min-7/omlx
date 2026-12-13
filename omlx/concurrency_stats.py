@@ -8,6 +8,14 @@ keeps: admission takes it, the streaming wrapper releases it in a ``finally``,
 so an aborted or disconnected stream ends exactly when it ends. ``in_flight``
 is read from ``EngineEntry.in_use`` at snapshot time; only the peak and the
 served total are counters here, and neither can drift from the lease.
+
+``requests_rejected`` (#179) is the other direction: admissions this server
+refused, counted at the pool's typed refusals only (too large, insufficient
+memory, busy, the #177 shared-helper gate). It cannot ride the lease — a
+refusal never takes one — so it is its own counter, incremented where the
+pool raises. Pre-pool rejections (404, 422, auth) are not counted: they never
+reached admission. A refusal for a model that is not loaded creates the
+entry, because "a load was refused for want of room" is exactly that case.
 """
 
 from __future__ import annotations
@@ -29,6 +37,7 @@ class ConcurrencyStats:
         self._lock = threading.Lock()
         self._peak: Dict[str, int] = {}
         self._served: Dict[str, int] = {}
+        self._rejected: dict[str, int] = {}
         self.since = int(time.time())
 
     def acquired(self, model_id: str, in_flight: int) -> None:
@@ -43,6 +52,11 @@ class ConcurrencyStats:
             self._served[model_id] = self._served.get(model_id, 0) + 1
             self._peak.setdefault(model_id, 0)
 
+    def rejected(self, model_id: str) -> None:
+        """Record a refused admission: the pool declined to admit this model (#179)."""
+        with self._lock:
+            self._rejected[model_id] = self._rejected.get(model_id, 0) + 1
+
     def snapshot(
         self,
         in_flight: Mapping[str, int],
@@ -50,8 +64,8 @@ class ConcurrencyStats:
     ) -> Dict[str, Any]:
         """The /health ``concurrency`` block.
 
-        Every model that is loaded, has ever been leased, or has a live count
-        appears with all three integers. Counters survive an unload, so a
+        Every model that is loaded, has ever been leased, has ever been
+        refused, or has a live count appears with all four integers. Counters survive an unload, so a
         model's ``requests_served`` is its total since the process started.
 
         ``requests_served`` counts every lease released -- completion,
@@ -70,14 +84,20 @@ class ConcurrencyStats:
         with self._lock:
             peak = dict(self._peak)
             served = dict(self._served)
+            rejected = dict(self._rejected)
         model_ids = sorted(
-            set(peak) | set(served) | set(in_flight) | set(extra_model_ids)
+            set(peak)
+            | set(served)
+            | set(rejected)
+            | set(in_flight)
+            | set(extra_model_ids)
         )
         models = {
             model_id: {
                 "in_flight": int(in_flight.get(model_id, 0)),
                 "peak_in_flight": int(peak.get(model_id, 0)),
                 "requests_served": int(served.get(model_id, 0)),
+                "requests_rejected": int(rejected.get(model_id, 0)),
             }
             for model_id in model_ids
         }

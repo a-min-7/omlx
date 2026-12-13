@@ -23,7 +23,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 if TYPE_CHECKING:
     from .cluster.deployment import ClusterDeployment
@@ -1598,7 +1598,11 @@ class EnginePool:
         if cancelled:
             raise asyncio.CancelledError
         if entry.engine is not engine:
-            raise ModelBusyError(entry.model_id, "load a SpecPrefill draft")
+            # get_engine is this helper's only caller, so this refusal is an
+            # admission refusal and is counted like the others (#179).
+            self._refuse_admission(
+                entry.model_id, ModelBusyError(entry.model_id, "load a SpecPrefill draft")
+            )
 
     @property
     def model_count(self) -> int:
@@ -2271,8 +2275,31 @@ class EnginePool:
             or self._entry_has_scheduler_work(entry)
         )
 
-    def _raise_if_reload_busy(self, entry: EngineEntry, operation: str) -> None:
+    def _refuse_admission(self, model_id: str, error: Exception) -> NoReturn:
+        """Count a refused admission and raise it (#179).
+
+        The one place a refusal is counted, so the counter cannot drift from
+        the raise sites and a new refusal inside ``get_engine`` cannot be added
+        without passing through here. Counting happens before the raise, with
+        no lock of the pool held: the increments are the stats object's own.
+        """
+        self.concurrency.rejected(model_id)
+        raise error
+
+    def _raise_if_reload_busy(
+        self, entry: EngineEntry, operation: str, *, count: bool = False
+    ) -> None:
+        """Refuse a reload while the model is busy; counted when it is admission.
+
+        Callers inside ``get_engine`` pass ``count=True``; the distributed
+        cluster activation path does not, because it is an admin action, not a
+        request this server refused to admit (#179).
+        """
         if self._entry_is_busy(entry):
+            if count:
+                self._refuse_admission(
+                    entry.model_id, ModelBusyError(entry.model_id, operation)
+                )
             raise ModelBusyError(entry.model_id, operation)
 
     @staticmethod
@@ -2766,13 +2793,16 @@ class EnginePool:
             live.get("request_id"),
             live.get("prompt_tokens"),
         )
-        raise HelperPrefillBusyError(
-            model_id=model_id,
-            node_id=node_id,
-            serving_model=serving_model,
-            request_id=live.get("request_id"),
-            prompt_tokens=live.get("prompt_tokens"),
-            state_unknown=bool(live.get("jobs_unknown")),
+        self._refuse_admission(
+            model_id,
+            HelperPrefillBusyError(
+                model_id=model_id,
+                node_id=node_id,
+                serving_model=serving_model,
+                request_id=live.get("request_id"),
+                prompt_tokens=live.get("prompt_tokens"),
+                state_unknown=bool(live.get("jobs_unknown")),
+            ),
         )
 
     def _log_arming(self, model_id: str) -> None:
@@ -3201,7 +3231,10 @@ class EnginePool:
             if not entry:
                 raise ModelNotFoundError(model_id, list(self._entries.keys()))
             if entry.pending_unload_reason:
-                raise ModelBusyError(model_id, "start work while unload is pending")
+                self._refuse_admission(
+                    model_id,
+                    ModelBusyError(model_id, "start work while unload is pending"),
+                )
             expected_signature = self._engine_runtime_signature(
                 model_id,
                 runtime_settings,
@@ -3249,6 +3282,7 @@ class EnginePool:
                     self._raise_if_reload_busy(
                         entry,
                         "reload runtime settings variant",
+                        count=True,
                     )
                     logger.info(
                         "Runtime settings variant changed for %s; "
@@ -3263,7 +3297,7 @@ class EnginePool:
                     and force_lm
                     and isinstance(entry.engine, VLMBatchedEngine)
                 ):
-                    self._raise_if_reload_busy(entry, "reload as LM")
+                    self._raise_if_reload_busy(entry, "reload as LM", count=True)
                     logger.info(
                         f"Unloading VLM engine for {model_id} "
                         f"(force_lm=True, reloading as LM)"
@@ -3487,12 +3521,15 @@ class EnginePool:
                             current=failure_current,
                             tail="use a smaller model",
                         )
-                        raise ModelTooLargeError(
+                        self._refuse_admission(
                             model_id,
-                            admission_size,
-                            ceiling,
-                            binding=binding,
-                            advice=advice,
+                            ModelTooLargeError(
+                                model_id,
+                                admission_size,
+                                ceiling,
+                                binding=binding,
+                                advice=advice,
+                            ),
                         )
                     binding, advice = self._ceiling_binding_and_advice(
                         ceiling=ceiling,
@@ -3500,17 +3537,20 @@ class EnginePool:
                         tail="unload another model",
                     )
                     label = f"{binding} memory ceiling" if binding else "memory ceiling"
-                    raise InsufficientMemoryError(
-                        required=admission_size,
-                        current=failure_current,
-                        message=(
-                            f"Cannot load {model_id}: projected memory "
-                            f"{format_size(failure_projected)} would exceed "
-                            f"the {label} {format_size(ceiling)} "
-                            f"({failure_label}: {format_size(failure_current)}, "
-                            f"{admission_kind}: {format_size(admission_size)}). "
-                            f"{advice or DEFAULT_CEILING_ADVICE}."
-                            f"{lending_note()}"
+                    self._refuse_admission(
+                        model_id,
+                        InsufficientMemoryError(
+                            required=admission_size,
+                            current=failure_current,
+                            message=(
+                                f"Cannot load {model_id}: projected memory "
+                                f"{format_size(failure_projected)} would exceed "
+                                f"the {label} {format_size(ceiling)} "
+                                f"({failure_label}: {format_size(failure_current)}, "
+                                f"{admission_kind}: {format_size(admission_size)}). "
+                                f"{advice or DEFAULT_CEILING_ADVICE}."
+                                f"{lending_note()}"
+                            ),
                         ),
                     )
 

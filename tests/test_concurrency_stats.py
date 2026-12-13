@@ -54,6 +54,7 @@ class TestConcurrencyStats:
             "in_flight": 1,
             "peak_in_flight": 2,
             "requests_served": 1,
+            "requests_rejected": 0,
         }
         assert isinstance(block["since"], int)
 
@@ -69,6 +70,7 @@ class TestConcurrencyStats:
             "in_flight": 2,
             "peak_in_flight": 0,
             "requests_served": 0,
+            "requests_rejected": 0,
         }
         assert block["models"]["c"]["peak_in_flight"] == 0
         assert sorted(block["models"]) == ["a", "b", "c"]
@@ -88,6 +90,7 @@ class TestPoolConcurrency:
             "in_flight": 2,
             "peak_in_flight": 2,
             "requests_served": 0,
+            "requests_rejected": 0,
         }
 
         asyncio.run(pool.release_engine("model-a"))
@@ -98,6 +101,7 @@ class TestPoolConcurrency:
             "in_flight": 0,
             "peak_in_flight": 2,
             "requests_served": 2,
+            "requests_rejected": 0,
         }
 
     def test_counters_survive_an_unload(self, two_models):
@@ -111,3 +115,124 @@ class TestPoolConcurrency:
         assert block["in_flight"] == 0
         assert block["requests_served"] == 1
         assert block["peak_in_flight"] == 1
+
+
+# -- requests_rejected (#179): admissions this server refused ---------------
+
+
+class TestRequestsRejectedCounter:
+    def test_a_refused_model_appears_with_no_lease_history(self):
+        """A refusal for a model that was never loaded still shows its key."""
+        stats = ConcurrencyStats()
+        stats.rejected("never-loaded")
+
+        block = stats.snapshot({})
+        assert block["models"]["never-loaded"] == {
+            "in_flight": 0,
+            "peak_in_flight": 0,
+            "requests_served": 0,
+            "requests_rejected": 1,
+        }
+
+    def test_the_counter_is_per_model_and_additive(self):
+        stats = ConcurrencyStats()
+        stats.rejected("a")
+        stats.rejected("a")
+        stats.rejected("b")
+
+        models = stats.snapshot({})["models"]
+        assert models["a"]["requests_rejected"] == 2
+        assert models["b"]["requests_rejected"] == 1
+
+
+def _reject(pool, model_id):
+    """Run a load expected to be refused; return the exception."""
+    with (
+        patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+        patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+    ):
+        with pytest.raises(Exception) as caught:
+            asyncio.run(pool.get_engine(model_id))
+    return caught.value
+
+
+class TestPoolRefusalsAreCounted:
+    def test_a_too_large_model_counts_one(self, two_models):
+        from omlx.exceptions import ModelTooLargeError
+
+        pool = _make_pool(ceiling=1)  # nothing can fit
+        pool.discover_models(str(two_models))
+
+        error = _reject(pool, "model-b")
+
+        assert isinstance(error, ModelTooLargeError)
+        block = pool.concurrency_stats()["models"]["model-b"]
+        assert block["requests_rejected"] == 1
+        # The model was never admitted, so it has no lease history.
+        assert block["requests_served"] == 0
+        assert block["in_flight"] == 0
+        assert "model-b" not in pool.get_loaded_model_ids()
+
+    def test_insufficient_memory_counts_one(self, two_models):
+        from omlx.exceptions import InsufficientMemoryError
+
+        ceiling = 10 * 1024**3
+        pool = _make_pool(ceiling=ceiling)
+        pool.discover_models(str(two_models))
+
+        with (
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=ceiling),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=ceiling),
+        ):
+            with pytest.raises(InsufficientMemoryError):
+                asyncio.run(pool.get_engine("model-a"))
+
+        assert pool.concurrency_stats()["models"]["model-a"]["requests_rejected"] == 1
+
+    def test_a_busy_unload_pending_model_counts_one(self, two_models):
+        from omlx.exceptions import ModelBusyError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(two_models))
+        pool._entries["model-a"].pending_unload_reason = "unload pending"
+
+        error = _reject(pool, "model-a")
+
+        assert isinstance(error, ModelBusyError)
+        assert pool.concurrency_stats()["models"]["model-a"]["requests_rejected"] == 1
+
+    def test_the_helper_gate_counts_one(self, two_models):
+        from omlx.exceptions import HelperPrefillBusyError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(two_models))
+        pool._prefill_helper_node = lambda model_id: "node-1"
+        pool._live_helper_prefill_on_node = lambda node_id, model_id: (
+            "serving-model",
+            {"request_id": "req-1", "prompt_tokens": 52000, "jobs_unknown": False},
+        )
+
+        error = _reject(pool, "model-a")
+
+        assert isinstance(error, HelperPrefillBusyError)
+        assert pool.concurrency_stats()["models"]["model-a"]["requests_rejected"] == 1
+
+    def test_a_successful_load_does_not_count(self, two_models):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(two_models))
+
+        _lease(pool, "model-a")
+
+        block = pool.concurrency_stats()["models"]["model-a"]
+        assert block["requests_rejected"] == 0
+        assert block["requests_served"] == 0  # the lease is still held
+
+    def test_a_refusal_for_one_model_does_not_move_another(self, two_models):
+        pool = _make_pool(ceiling=1)
+        pool.discover_models(str(two_models))
+
+        _reject(pool, "model-b")
+
+        models = pool.concurrency_stats()["models"]
+        assert models["model-b"]["requests_rejected"] == 1
+        assert models["model-a"]["requests_rejected"] == 0
