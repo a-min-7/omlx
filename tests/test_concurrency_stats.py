@@ -288,8 +288,7 @@ class TestPoolRefusalsAreCounted:
         assert pool.concurrency_stats()["models"]["model-a"]["requests_rejected"] == 1
 
     def test_an_admin_reload_busy_is_not_counted(self, two_models):
-        """The one admin caller opts out: cluster activation is not a refused
-        admission, and a future reader must be able to see the choice."""
+        """count=False is honoured: the admin path must not inflate (#179)."""
         from omlx.exceptions import ModelBusyError
 
         pool = _make_pool(ceiling=10 * 1024**3)
@@ -301,3 +300,15 @@ class TestPoolRefusalsAreCounted:
             pool._raise_if_reload_busy(entry, "activate distributed cluster", count=False)
 
         assert pool.concurrency_stats()["models"]["model-a"]["requests_rejected"] == 0
+
+    def test_the_count_argument_is_required(self, two_models):
+        """t4's F1-residual, closed by construction: no caller can inherit a
+        default, so the call site always states whether it counts. A pin that
+        hard-codes the flag in the test cannot protect the wiring; a required
+        keyword means there is no default to inherit."""
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(two_models))
+        entry = pool._entries["model-a"]
+
+        with pytest.raises(TypeError):
+            pool._raise_if_reload_busy(entry, "no flag")

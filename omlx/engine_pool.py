@@ -2299,15 +2299,17 @@ class EnginePool:
         raise error
 
     def _raise_if_reload_busy(
-        self, entry: EngineEntry, operation: str, *, count: bool = True
+        self, entry: EngineEntry, operation: str, *, count: bool
     ) -> None:
-        """Refuse a reload while the model is busy; counted unless told not to.
+        """Refuse a reload while the model is busy; the caller states whether it counts.
 
-        Counted by default: the admission callers are the common case, and a
-        future admission caller that forgot an opt-in flag would undercount
-        silently — the fail-open direction. The one admin caller, distributed
-        cluster activation, says ``count=False`` explicitly, where a reviewer
-        can see it and ask why (#179).
+        ``count`` is a required keyword on purpose (#179 review): with a
+        default, one class of caller inherits the wrong behaviour silently —
+        an admission caller that forgets under-reports, an admin caller that
+        forgets inflates. Required, every caller says what it means and the
+        call site is where a reviewer reads it. The admission calls in
+        ``get_engine`` pass True; the distributed cluster activation path
+        passes False, because it is an admin action, not a refused admission.
         """
         if self._entry_is_busy(entry):
             error = ModelBusyError(entry.model_id, operation)
@@ -3295,6 +3297,7 @@ class EnginePool:
                     self._raise_if_reload_busy(
                         entry,
                         "reload runtime settings variant",
+                        count=True,
                     )
                     logger.info(
                         "Runtime settings variant changed for %s; "
@@ -3309,7 +3312,7 @@ class EnginePool:
                     and force_lm
                     and isinstance(entry.engine, VLMBatchedEngine)
                 ):
-                    self._raise_if_reload_busy(entry, "reload as LM")
+                    self._raise_if_reload_busy(entry, "reload as LM", count=True)
                     logger.info(
                         f"Unloading VLM engine for {model_id} "
                         f"(force_lm=True, reloading as LM)"
