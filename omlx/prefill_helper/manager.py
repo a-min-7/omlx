@@ -65,9 +65,12 @@ _BUSY_MAX_DEFER_S = 600.0
 # A session death this soon after another model took the Mac is a displacement.
 # Later than that, a dropped connection is a blip and the helper retries.
 _REPLACED_WINDOW_S = 30.0
-# A displaced helper re-arms only after its node has looked free this long: no
-# live holder and no start in progress. Shorter than a start, and two loaded
-# models on one node take the Mac from each other in a loop (2026-12-13).
+# A displaced helper re-arms only once its stop is this old AND no other model
+# is holding or starting on the node. The window alone cannot bound a slow
+# start — that is the _NODE_STARTS condition, and both are needed: with only
+# the window, a displacer mid-start still looked "gone" to its victim, and two
+# loaded models took the Mac from each other in a loop (2026-12-13, five
+# cycles in three minutes, live).
 _DISPLACED_SETTLE_S = 60.0
 # A start that holds the node lock this long is warned about once: an
 # unanswered prompt or a hung copy is otherwise visible only in a status.
@@ -929,7 +932,13 @@ class PrefillHelperManager:
         The stop's ``since`` is re-stamped by every displacement, so a helper
         that keeps losing the Mac never looks settled.
         """
-        if time.time() - float(status.get("since") or 0.0) < _DISPLACED_SETTLE_S:
+        since = status.get("since")
+        if not isinstance(since, (int, float)):
+            # Fail closed: a status dict rebuilt by something that did not go
+            # through _set is a bug, not a free node. Waiting is cheap here and
+            # flapping is not (t4's F4; the #177 gate answers the same way).
+            return False
+        if time.time() - float(since) < _DISPLACED_SETTLE_S:
             return False
         if _holder_model(self.node_id):
             return False

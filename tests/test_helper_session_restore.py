@@ -354,3 +354,17 @@ def test_a_settled_free_node_re_arms():
     manager = _displaced_manager(session=None, since=time.time() - 600)
     manager.retry_if_offline()
     assert manager._commands.get_nowait() == ("retry",)
+
+
+def test_a_status_without_since_is_not_settled():
+    """F4: an unreadable stop time fails closed. Waiting is cheap; flapping
+    is not, and a status rebuilt outside _set is a bug, not a free node."""
+    manager = _displaced_manager(session=None)
+    manager._status = {
+        "state": "stopped",
+        "reason": "helper-a is now helping another model",
+        "displaced": True,
+    }
+    assert manager._displacement_settled(manager._status) is False
+    manager.retry_if_offline()
+    assert manager._commands.empty()
