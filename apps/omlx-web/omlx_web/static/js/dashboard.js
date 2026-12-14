@@ -4263,11 +4263,15 @@
                 } catch (err) {
                     // Network errors mid-restart are expected if the server
                     // dies before sending the 202; fall through to polling.
+                    // The 202 body is lost here, so budget the worst case
+                    // from the server's defaults (#202): drain grace 180 s +
+                    // RESTART_STARTUP_FALLBACK_S 60 s + respawn allowance
+                    // 15 s + 60 s margin.
                     this.restartServer = {
                         status: 'waiting',
                         message: window.t('settings.server.restart_status_waiting'),
                     };
-                    this._restartServerPoll();
+                    this._restartServerPoll((180 + 60 + 15 + 60) * 1000);
                     return;
                 }
 

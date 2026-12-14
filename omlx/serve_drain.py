@@ -42,12 +42,12 @@ RESTART_DRAIN_GRACE_ENV = "OMLX_RESTART_DRAIN_GRACE_S"
 # the hint covers the outage instead of sending the client back into it.
 RESTART_RESPAWN_ALLOWANCE_S = 15.0
 
-# Startup allowance used when the process has not yet recorded how long its
-# own startup took — only reachable while /health is still "loading", before
-# the first pinned preload completes. Conservative: a restart on the host is
-# 38.7-41.8 s to "Server initialized" including the 15 s throttle, plus the
-# pinned preload after it. Named in the 202 body's documentation so a caller
-# never multiplies a null.
+# Startup allowance used when no startup has been recorded yet — before the
+# first pinned preload completes, or on a process that never runs it (no
+# engine pool, a preload that does not finish). Conservative: a restart on
+# the host is 38.7-41.8 s to "Server initialized" including the 15 s throttle,
+# plus the pinned preload after it. Named in the 202 body's documentation so
+# a caller never multiplies a null.
 RESTART_STARTUP_FALLBACK_S = 60.0
 
 # Wall clock at import of the server module (uvicorn imports omlx.server:app

@@ -752,3 +752,181 @@ class TestHealthDrainBlock:
         assert block["grace_seconds"] == 30.0
         assert isinstance(block["started_at"], float)
         assert isinstance(block["deadline_at"], float)
+
+
+_DRAIN_ABORT_TEXT = (
+    "oMLX is restarting: this request exceeded the drain grace and was "
+    "aborted; retry shortly."
+)
+
+
+def _fake_stream_output(**overrides):
+    fields = dict(
+        new_text="",
+        text="",
+        tokens=[],
+        new_token_ids=[],
+        generated_at=None,
+        first_token_at=None,
+        generated_until=None,
+        completion_tokens=0,
+        prompt_tokens=1,
+        finished=False,
+        finish_reason=None,
+        tool_calls=None,
+        logprobs=None,
+        cached_tokens=0,
+        error=None,
+        error_code=None,
+        output_text="",
+        output_token_ids=[],
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+class _DrainingStreamEngine:
+    """Yields one partial output, then raises the deadline abort error.
+
+    That is what EngineCore.stream_outputs does on a server_draining output:
+    yield it, then _raise_request_output_error.
+    """
+
+    tokenizer = None
+    model_name = "test-model"
+    model_type = "llama"
+
+    async def stream_chat(self, messages=None, **kwargs):
+        yield _fake_stream_output(new_text="partial")
+        raise ServerDrainingError(_DRAIN_ABORT_TEXT)
+
+
+class TestInBandDrainErrors:
+    @pytest.mark.asyncio
+    async def test_chat_sse_error_chunk_carries_the_drain_code(self):
+        from omlx.api.openai_models import ChatCompletionRequest
+        from omlx.server import stream_chat_completion
+
+        messages = [{"role": "user", "content": "Hi"}]
+        request = ChatCompletionRequest(
+            model="test-model", messages=messages, stream=True
+        )
+        events = [
+            event
+            async for event in stream_chat_completion(
+                _DrainingStreamEngine(), messages, request
+            )
+        ]
+        assert events[-1].strip() == "data: [DONE]"
+        payloads = [
+            json.loads(event[len("data: "):])
+            for event in events
+            if event.startswith("data: {")
+        ]
+        assert payloads[-1]["error"]["code"] == DRAIN_ERROR_CODE
+        assert payloads[-1]["error"]["type"] == "server_error"
+        assert "restarting" in payloads[-1]["error"]["message"]
+
+    @pytest.mark.asyncio
+    async def test_anthropic_stream_error_event_carries_the_drain_code(self):
+        from omlx.api.anthropic_models import MessagesRequest
+        from omlx.server import stream_anthropic_messages
+
+        messages = [{"role": "user", "content": "Hi"}]
+        request = MessagesRequest(
+            model="test-model", max_tokens=16, messages=messages, stream=True
+        )
+        events = [
+            event
+            async for event in stream_anthropic_messages(
+                _DrainingStreamEngine(), messages, request
+            )
+        ]
+        blob = "".join(events)
+        assert "event: error" in blob
+        error_events = [e for e in events if e.startswith("event: error")]
+        assert len(error_events) == 1
+        data_line = next(
+            line for line in error_events[0].splitlines() if line.startswith("data: ")
+        )
+        payload = json.loads(data_line[len("data: "):])
+        assert payload["type"] == "error"
+        assert payload["error"]["type"] == "api_error"
+        assert payload["error"]["code"] == DRAIN_ERROR_CODE
+        assert "event: message_stop" in blob.split("event: error", 1)[1]
+
+    @pytest.mark.asyncio
+    async def test_responses_stream_failed_event_carries_the_drain_code(self):
+        from omlx.api.responses_models import ResponsesRequest
+        from omlx.server import stream_responses_api
+
+        messages = [{"role": "user", "content": "Hi"}]
+        request = ResponsesRequest(model="test-model", input="Hi", stream=True)
+        events = [
+            event
+            async for event in stream_responses_api(
+                _DrainingStreamEngine(), messages, request, store_response=False
+            )
+        ]
+        failed = [e for e in events if e.startswith("event: response.failed")]
+        assert failed, "".join(events)
+        data_line = next(
+            line for line in failed[0].splitlines() if line.startswith("data: ")
+        )
+        payload = json.loads(data_line[len("data: "):])
+        assert payload["type"] == "response.failed"
+        assert payload["response"]["error"]["code"] == DRAIN_ERROR_CODE
+
+    @pytest.mark.asyncio
+    async def test_json_keepalive_body_carries_the_drain_code_after_200_committed(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        from omlx import server as server_mod
+
+        async def aborted():
+            raise ServerDrainingError(_DRAIN_ABORT_TEXT)
+
+        fake_request = SimpleNamespace(
+            method="POST",
+            url=SimpleNamespace(path="/v1/chat/completions"),
+            is_disconnected=AsyncMock(return_value=False),
+        )
+        chunks = [
+            chunk
+            async for chunk in server_mod._with_json_keepalive(
+                fake_request, aborted(), interval=0.01, disconnect_poll=0.01
+            )
+        ]
+        body = json.loads("".join(chunks))
+        assert body["error"]["code"] == DRAIN_ERROR_CODE
+        assert body["error"]["type"] == "server_error"
+        assert "restarting" in body["error"]["message"]
+
+
+class TestServerWiring:
+    """F1: the real app must carry the gate and the handler (#202)."""
+
+    def test_the_real_app_wires_the_gate_outermost_and_the_handler(self):
+        from omlx import server as server_mod
+
+        classes = [getattr(m, "cls", None) for m in server_mod.app.user_middleware]
+        assert DrainGateMiddleware in classes
+        # add_middleware prepends, so user_middleware[0] is the outermost
+        # wrapper: the gate answers before the body is read or auth runs.
+        assert classes[0] is DrainGateMiddleware
+        assert (
+            server_mod.app.exception_handlers.get(ServerDrainingError)
+            is server_mod.server_draining_handler
+        )
+
+    def test_the_real_app_answers_a_draining_inference_post_503(self):
+        from omlx import server as server_mod
+
+        get_drain().begin("restart", 30.0)
+        client = TestClient(server_mod.app)
+        r = client.post("/v1/chat/completions", json={})
+        assert r.status_code == 503
+        assert r.json()["error"]["code"] == DRAIN_ERROR_CODE
+        assert "retry-after" in r.headers
