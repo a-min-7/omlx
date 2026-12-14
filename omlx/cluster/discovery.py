@@ -248,6 +248,35 @@ _TX_FAIL_LOG_INTERVAL = 60.0
 # multicast state; rebuilding is the only reliable escape.
 _TX_FAIL_RESET_ROUNDS = 3
 
+# Errnos that mean "the OS refused the bind for a permission reason". On macOS
+# a denied Local Network permission surfaces here, so these are the ones that
+# justify the "blocked" hint. EADDRINUSE/EBUSY are deliberately NOT in this set
+# (#78): the common cause is a second omlx holding the multicast socket, and
+# sending that operator to Privacy settings would point at something that is
+# not there.
+_PERMISSION_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
+_HOLDER_ERRNOS = frozenset({errno.EADDRINUSE, errno.EBUSY})
+
+# Consecutive failed socket opens before the loop logs one critical. Six is
+# past the 32 s step of the backoff: a minute of silence is a state, not a blip.
+_SOCKET_FAILURES_CRITICAL = 6
+
+
+def socket_failure_reason(exc: OSError) -> str:
+    """What an operator should do about a failed multicast socket open (#78)."""
+    if exc.errno in _HOLDER_ERRNOS:
+        return (
+            "the multicast socket is held by another process — usually a "
+            "second omlx on this Mac"
+        )
+    if exc.errno in _PERMISSION_ERRNOS:
+        return (
+            "the OS refused the bind — on macOS usually a denied Local "
+            "Network permission (System Settings → Privacy & Security → "
+            "Local Network)"
+        )
+    return "the socket could not be opened"
+
 
 def cluster_hash_u64(cluster_name: str) -> int:
     """blake2s(cluster_name)[:8] as a big-endian u64."""
@@ -902,8 +931,19 @@ class DiscoveryService:
         self._last_tx_ok_wall: float | None = None
         self._last_tx_error: str | None = None
         self._needs_socket_reset = False
-        self._consecutive_socket_resets = 0
+        self._socket_attempts = 0
         self._last_socket_reset_at = 0.0
+        # Consecutive failed socket opens, and the last OS error. Reported by
+        # health() so "alive but no socket" carries its cause instead of
+        # reading like "no peers nearby" (#78).
+        #
+        # Two counters on purpose: _socket_failures counts failed OPENS and is
+        # cleared by an open; _socket_attempts (the health field "socket_resets",
+        # kept for its consumers) counts attempts and is cleared only by a
+        # successful HELLO — a socket that opens and transmits nothing has not
+        # earned a fresh backoff ladder (t4 Q2, #78).
+        self._socket_failures = 0
+        self._last_socket_error: str | None = None
         self._local_network_blocked_suspected = False
         self._zc_instance: Any | None = None
         self._zc_browser: Any | None = None
@@ -991,11 +1031,15 @@ class DiscoveryService:
             "multicast_loop_alive": threads.get("omlx-discovery-mcast", False),
             "maintenance_loop_alive": threads.get("omlx-discovery-maint", False),
             "socket_open": self._socket is not None,
+            # #78: "alive but no socket" carries its cause, so it does not
+            # read like "no peers nearby".
+            "socket_failures": self._socket_failures,
+            "last_socket_error": self._last_socket_error,
             "joined_interfaces": joined,
             "last_hello_tx_ok_at": self._last_tx_ok_wall,
             "last_hello_tx_error": self._last_tx_error,
             "consecutive_tx_fail_rounds": self._consecutive_tx_fail_rounds,
-            "socket_resets": self._consecutive_socket_resets,
+            "socket_resets": self._socket_attempts,
             "local_network_blocked_suspected": (self._local_network_blocked_suspected),
             "candidates": len(self._candidates),
             "candidate_states": candidate_states,
@@ -1253,61 +1297,75 @@ class DiscoveryService:
             self._joined[name] = ifindex
 
     def _multicast_loop(self) -> None:
-        try:
-            sock = self._socket_factory()
-        except OSError as exc:
-            logger.warning("cluster multicast discovery unavailable: %s", exc)
-            return
-        self._socket = sock
+        # The first open's FAILURE takes the same path as a rebuild (#78). It
+        # used to be a try/except that logged one WARNING and returned, so a
+        # permanent bind failure (a second instance holding the socket, a
+        # denied Local Network permission) became a crash-loop through
+        # _supervised: one WARNING every two seconds, forever, with no backoff,
+        # no escalation and nothing an operator could see.
+        sock: Any | None = None
         last_hello = 0.0
         last_ifaces = 0.0
         last_reset_warn = 0.0
         try:
+            self._note_socket_open(self._socket_factory())
+            sock = self._socket
+        except OSError as exc:
+            # Not fatal, and not a reason to return: the loop below retries on
+            # the same backoff as a rebuild (#78). Returning here made a
+            # permanent bind failure a 2 s crash-loop through _supervised, one
+            # WARNING at a time, with no state an operator could read.
+            self._note_socket_failure(exc, last_reset_warn)
+            last_reset_warn = time.monotonic()
+            self._last_socket_reset_at = last_reset_warn
+            self._socket_attempts += 1
+            self._needs_socket_reset = True
+        try:
             while not self._stop.is_set():
-                if self._needs_socket_reset:
+                if sock is None or self._needs_socket_reset:
                     # Exponential backoff: a process-level wedge (e.g. a
                     # denied macOS Local Network permission) survives socket
                     # rebuilds, so rebuilding every second just spams the
                     # log and burns CPU. Back off to at most one rebuild
                     # per 60s; the first success resets the schedule.
                     now_mono = time.monotonic()
-                    backoff = min(2.0 ** min(self._consecutive_socket_resets, 6), 60.0)
+                    backoff = min(2.0 ** min(self._socket_attempts, 6), 60.0)
                     if now_mono - self._last_socket_reset_at < backoff:
                         self._stop.wait(1.0)
                         continue
                     self._needs_socket_reset = False
                     self._last_socket_reset_at = now_mono
-                    self._consecutive_socket_resets += 1
-                    with suppress(Exception):
-                        sock.close()
+                    self._socket_attempts += 1
+                    if sock is not None:
+                        with suppress(Exception):
+                            sock.close()
                     with self._lock:
                         self._joined.clear()
                     try:
                         sock = self._socket_factory()
                     except OSError as exc:
-                        now_wall = time.monotonic()
-                        if now_wall - last_reset_warn >= 60.0:
-                            last_reset_warn = now_wall
-                            logger.warning(
-                                "multicast socket rebuild failed: %s; retrying",
-                                exc,
-                            )
+                        self._note_socket_failure(exc, last_reset_warn)
+                        last_reset_warn = time.monotonic()
                         self._needs_socket_reset = True
                         self._stop.wait(1.0)
                         continue
-                    self._socket = sock
+                    self._note_socket_open(sock)
                     last_ifaces = 0.0  # force an immediate re-join pass
-                    if self._consecutive_socket_resets == 6:
+                    if self._socket_attempts == 6:
                         self._local_network_blocked_suspected = True
+                        # On the SUCCESS side, so this is a recovery, not a
+                        # death sentence (#78 t4 F2): the socket is open at
+                        # the moment it fires. The never-opened case has its
+                        # own critical in _note_socket_failure.
                         logger.critical(
-                            "cluster multicast still dead after %d socket "
-                            "rebuilds — on macOS this is usually a denied "
-                            "Local Network permission (System Settings → "
-                            "Privacy & Security → Local Network) or a wedged "
-                            "process (a server restart clears it); peers can "
-                            "always be added manually via POST "
-                            "/api/cluster/devices/manual",
-                            self._consecutive_socket_resets,
+                            "cluster multicast socket reopened after %d "
+                            "attempts; if peers stay invisible, on macOS this "
+                            "is usually a denied Local Network permission "
+                            "(System Settings → Privacy & Security → Local "
+                            "Network) or a wedged process (a server restart "
+                            "clears it); peers can always be added manually "
+                            "via POST /api/cluster/devices/manual",
+                            self._socket_attempts,
                         )
                 now = self._clock()
                 if now - last_ifaces >= self.config.iface_poll_interval:
@@ -1331,12 +1389,56 @@ class DiscoveryService:
                     # the loop (and with it, all discovery).
                     logger.exception("discovery datagram handler failed")
         finally:
-            with suppress(Exception):
-                sock.close()
+            if sock is not None:
+                with suppress(Exception):
+                    sock.close()
             if self._socket is sock:
                 self._socket = None
             with self._lock:
                 self._joined.clear()
+
+    def _note_socket_open(self, sock: Any) -> None:
+        """Record a successful open — the one place both paths do it (#78).
+
+        t4 F1: the entry path set the socket and cleared nothing, so a service
+        whose thread `_supervised` restarted after six failures reported
+        `socket_failures: 6` and a stale error beside `socket_open: true`. One
+        bookkeeping point for both paths is the fix that cannot be forgotten
+        on the next path added.
+        """
+        self._socket = sock
+        self._socket_failures = 0
+        self._last_socket_error = None
+
+    def _note_socket_failure(self, exc: OSError, last_warn: float) -> None:
+        """Record a failed open, and escalate once the streak is a state (#78).
+
+        One WARNING per minute, not one per attempt: the backoff already caps
+        the attempts, and the old 2 s restart put thirty lines in that minute.
+        The critical is keyed on the streak and names the right remedy for the
+        error class, because "socket held by another omlx" and "Local Network
+        denied" are different fixes.
+        """
+        self._socket_failures += 1
+        self._last_socket_error = str(exc)
+        reason = socket_failure_reason(exc)
+        if exc.errno in _PERMISSION_ERRNOS:
+            self._local_network_blocked_suspected = True
+        if time.monotonic() - last_warn >= _TX_FAIL_LOG_INTERVAL:
+            logger.warning(
+                "multicast socket unavailable (%d consecutive): %s; retrying "
+                "with backoff",
+                self._socket_failures,
+                reason,
+            )
+        if self._socket_failures == _SOCKET_FAILURES_CRITICAL:
+            logger.critical(
+                "cluster discovery has no multicast socket after %d attempts: "
+                "%s. Peers can always be added manually via POST "
+                "/api/cluster/devices/manual.",
+                self._socket_failures,
+                reason,
+            )
 
     def _send_hello(self, sock: Any) -> None:
         with self._lock:
@@ -1369,7 +1471,7 @@ class DiscoveryService:
                     logger.log(5, "HELLO send on if %d failed: %s", ifindex, exc)
         if any_ok:
             self._consecutive_tx_fail_rounds = 0
-            self._consecutive_socket_resets = 0
+            self._socket_attempts = 0
             self._local_network_blocked_suspected = False
             self._last_tx_ok_wall = time.time()
             self._last_tx_error = None

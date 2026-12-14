@@ -1267,12 +1267,12 @@ def test_multicast_loop_rebuild_backoff_survives_deep_reset_count():
         return socks.pop(0)
 
     service, _ = _service(socket_factory=factory, interface_lister=lambda: [])
-    service._consecutive_socket_resets = 1024
+    service._socket_attempts = 1024
     service._needs_socket_reset = True
 
     service._multicast_loop()
 
-    assert service._consecutive_socket_resets == 1025
+    assert service._socket_attempts == 1025
 
 
 def test_spawned_thread_restarts_after_crash(monkeypatch):
@@ -1312,12 +1312,12 @@ def test_blocked_suspicion_flag_lifecycle():
     service, _ = _service(socket_factory=lambda: sock)
     service._joined = {"en0": 10}
     service._local_network_blocked_suspected = True
-    service._consecutive_socket_resets = 6
+    service._socket_attempts = 6
 
     service._send_hello(sock)  # a successful round ends the suspicion
 
     assert service._local_network_blocked_suspected is False
-    assert service._consecutive_socket_resets == 0
+    assert service._socket_attempts == 0
 
     service._local_network_blocked_suspected = True
     service._handle_hello(7, service._cluster_hash, ("fe80::99", 53413), sock)
@@ -1553,3 +1553,128 @@ def test_reap_stale_advertisers_stops_only_another_versions_advertiser():
 
     assert stopped == [99001]
     assert killed == [(99001, signal.SIGTERM)]
+
+
+# -- #78: a failed bind is a state, not a crash-loop --------------------------
+
+
+def test_a_failed_first_open_backs_off_instead_of_returning():
+    """The crash-loop: _multicast_loop used to log once and RETURN, so
+    _supervised restarted it every 2 s, forever, with no backoff and no state.
+    It now takes the same rebuild path, so it stays alive and recovers."""
+    attempts = []
+
+    def factory():
+        attempts.append(len(attempts))
+        if len(attempts) == 1:
+            raise OSError(errno.EACCES, "Permission denied")
+        service._stop.set()
+        return FakeSocket()
+
+    service, _ = _service(socket_factory=factory, interface_lister=lambda: [])
+    service._multicast_loop()
+
+    # Two attempts: the first failed, the loop backed off and retried. On the
+    # base it returns after one, and _supervised restarts it every 2 s.
+    assert len(attempts) == 2
+    # Reaching the success branch cleared the streak (the loop clears
+    # _socket itself on exit, so that is not the thing to assert).
+    assert service._socket_failures == 0
+    assert service._last_socket_error is None
+
+
+def test_a_held_socket_is_not_blamed_on_the_local_network_permission(caplog):
+    """#78's trigger is a second instance holding the socket. Sending that
+    operator to Privacy settings points at something that is not there."""
+    service, _ = _service()
+    error = OSError(errno.EADDRINUSE, "Address already in use")
+    with caplog.at_level(logging.WARNING):
+        service._note_socket_failure(error, 0.0)
+
+    assert service._local_network_blocked_suspected is False
+    assert "another process" in caplog.text
+    health = service.health()
+    assert health["socket_failures"] == 1
+    assert health["last_socket_error"] == str(error)
+    assert health["socket_open"] is False
+    assert health["multicast_loop_alive"] is False  # never started here
+
+
+def test_a_permission_failure_sets_the_local_network_suspicion():
+    service, _ = _service()
+    service._note_socket_failure(OSError(errno.EACCES, "Permission denied"), 0.0)
+
+    assert service._local_network_blocked_suspected is True
+    assert (
+        service.health()["last_socket_error"] == "[Errno 13] Permission denied"
+        or "Permission denied" in service.health()["last_socket_error"]
+    )
+
+
+def test_the_streak_escalates_once_and_names_the_remedy(caplog):
+    service, _ = _service()
+    error = OSError(errno.EADDRINUSE, "Address already in use")
+    with caplog.at_level(logging.CRITICAL):
+        for _ in range(6):
+            service._note_socket_failure(error, 0.0)
+
+    criticals = [r for r in caplog.records if r.levelno == logging.CRITICAL]
+    assert len(criticals) == 1  # once, not once per attempt
+    assert "another process" in caplog.text
+    assert service._socket_failures == 6
+
+
+def test_a_successful_open_clears_an_earlier_streak():
+    """t4 F1: the entry path set the socket and cleared nothing, so a thread
+    restarted by _supervised reported failures that were no longer true."""
+    service, _ = _service(socket_factory=lambda: FakeSocket())
+    error = OSError(errno.EADDRINUSE, "Address already in use")
+    service._note_socket_failure(error, 0.0)
+    service._note_socket_failure(error, 0.0)
+    assert service._socket_failures == 2
+
+    service._note_socket_open(FakeSocket())
+
+    assert service._socket_failures == 0
+    assert service._last_socket_error is None
+
+
+def test_a_restarted_loop_does_not_report_stale_failures():
+    """The reachable shape of F1: _supervised restarts the loop on the SAME
+    service object, so the entry open must clear what the last run recorded."""
+    service, _ = _service(socket_factory=lambda: FakeSocket(), interface_lister=lambda: [])
+    service._note_socket_failure(
+        OSError(errno.EADDRINUSE, "Address already in use"), 0.0
+    )
+    service._socket_attempts = 3
+    service._stop.set()  # the entry open still runs; the loop body does not
+
+    service._multicast_loop()
+
+    health = service.health()
+    assert health["socket_failures"] == 0
+    assert health["last_socket_error"] is None
+
+
+def test_the_six_attempt_critical_says_recovered_not_dead(caplog):
+    """t4 F2: it fires AFTER a successful reopen, so 'still dead' contradicts
+    the state at the moment it is logged."""
+    calls = []
+
+    def factory():
+        calls.append(1)
+        if len(calls) == 2:  # the entry open succeeds; the rebuild stops the loop
+            service._stop.set()
+        return FakeSocket()
+
+    service, _ = _service(socket_factory=factory, interface_lister=lambda: [])
+    service._socket_attempts = 5
+    service._needs_socket_reset = True
+
+    with caplog.at_level(logging.CRITICAL):
+        service._multicast_loop()
+
+    criticals = [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
+    assert len(criticals) == 1
+    assert "reopened after" in criticals[0]
+    assert "still dead" not in criticals[0]
