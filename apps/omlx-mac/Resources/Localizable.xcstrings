@@ -37422,19 +37422,19 @@
       }
     },
     "settings.acceleration.prefill_helper.fits" : {
-      "comment" : "Picker suffix with how many layers fit on the helper Mac",
+      "comment" : "Picker suffix with the MOST layers that fit on the helper Mac — a ceiling, not a target (#84)",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld Schichten passen"
+            "value" : "%lld Schichten passen höchstens"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld layers fit"
+            "value" : "%lld layers fit at most"
           }
         },
         "it" : {

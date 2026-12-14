@@ -1524,8 +1524,8 @@ private struct PrefillAcceleratorGroup: View {
                                       defaultValue: "Layers on the helper",
                                       comment: "Row label for the number of layers the helper Mac runs"),
                         sublabel: String(localized: "settings.acceleration.prefill_helper.layers.sub",
-                                         defaultValue: "Auto splits the work by the measured speed of both Macs.",
-                                         comment: "Sublabel for the Prefill Accelerator layer count"),
+                                         defaultValue: "Auto splits the work by the measured speed of both Macs. The most that fits is a ceiling, not a target — more offload is not always faster; a moderate split measured faster in our tests.",
+                                         comment: "Sublabel for the Prefill Accelerator layer count; says the fit is capacity, not a recommendation (#84)"),
                         isLast: statusText == nil) {
                         Popup(selection: vm.bind($vm.prefillHelperLayers, save: save),
                               width: .controlCompact, options: layerOptions)
@@ -1593,8 +1593,8 @@ private struct PrefillAcceleratorGroup: View {
                                 comment: "Picker suffix for a paired helper that needs an update"))
         } else if let fit = device.layersFit, fit > 0 {
             parts.append(String(localized: "settings.acceleration.prefill_helper.fits",
-                                defaultValue: "\(fit) layers fit",
-                                comment: "Picker suffix with how many layers fit on the helper Mac"))
+                                defaultValue: "\(fit) layers fit at most",
+                                comment: "Picker suffix with the MOST layers that fit on the helper Mac — a ceiling, not a target (#84)"))
         } else {
             parts.append(String(localized: "settings.acceleration.prefill_helper.no_memory",
                                 defaultValue: "not enough memory",

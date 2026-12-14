@@ -14,6 +14,7 @@ import signal
 import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -136,7 +137,61 @@ def helper_status(entry: Any) -> dict:
     return status
 
 
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _layers_fit_detail(info: dict, budgets: list[int]) -> dict:
+    """What the fit figure is and where it came from (#84)."""
+    return {
+        "kind": "capacity",
+        "measured_at": datetime.now(timezone.utc)
+        .astimezone()
+        .isoformat(timespec="seconds"),
+        "inputs": {
+            "available_bytes": _int_or_none(info.get("available")),
+            "memory_bytes": _int_or_none(info.get("memory")),
+            "budgets_bytes": [
+                value
+                for value in (_int_or_none(budget) for budget in budgets)
+                if value is not None
+            ],
+            "reserve_bytes": helper_reserve(info),
+            "source": "helper-daemon" if "budgets" in info else "paired-host",
+        },
+        "recommended_layers": None,
+    }
+
+
 def _candidate(device: dict[str, Any], model_path: str, adapter: Any) -> dict:
+    """One paired Mac, and whether it can help this model.
+
+    ``max_layers_fit`` is a CAPACITY answer — the most layers that still fit
+    on that Mac for this model — and it is deliberately not a target (#84).
+    Measured on one model, one prompt length and one co-tenant state, arming
+    to this maximum ran ~40 % slower than a moderate split, so "more offload"
+    is not monotonically better. ``layers_fit`` keeps its key beside it for
+    one release, deprecated in favour of the new name.
+
+    ``layers_fit_detail`` says what the figure is and where it came from:
+    ``kind`` is always ``"capacity"``. ``measured_at`` is when the helper's
+    memory report was MEASURED — the figure is computed from that report at
+    that instant, not from a stored benchmark; the key keeps the name agreed
+    in the issue even though the fit itself is computed, not measured.
+    ``inputs`` carries the figures it was computed from and ``source`` names
+    which report produced them.
+
+    ``recommended_layers`` is None, deliberately. A recommendation without
+    provenance is a guess wearing a number, so when one ever exists it must
+    carry: model fingerprint, helper node, k, warm mean seconds, n,
+    measured_at, oMLX version and helper commit. No code path sets it to a
+    number, and tests/test_prefill_fit_capacity.py fails if one starts to —
+    including the tempting default of the k~24 optimum, which is one model on
+    one prompt length on one helper node and not a property of the split.
+    """
     caps = device.get("caps") or {}
     row = {
         "node_id": device["node_id"],
@@ -176,7 +231,11 @@ def _candidate(device: dict[str, Any], model_path: str, adapter: Any) -> dict:
             info, adapter, row["name"], oqh_format.checkpoint_version(model_path)
         )
         is None,
+        # A ceiling, not a target (#84): same value under the new name, with
+        # the figure's provenance beside it.
         "layers_fit": held,
+        "max_layers_fit": held,
+        "layers_fit_detail": _layers_fit_detail(info, helper_budget(info)),
         "budget": info.get("budget"),
         "on_battery": bool(info.get("on_battery")),
         "lending": lending,
