@@ -944,18 +944,20 @@ class TestProcessStartClock:
     def test_process_clock_uses_the_os_creation_time_not_module_import(
         self, monkeypatch
     ):
-        import time
-
         import psutil
 
-        created = time.time() - 25.0
+        # Anchored to the module-import constant, not to the clock: in a full
+        # suite this test runs long after collection, so a create_time of
+        # time.time() - 25 s would be later than PROCESS_STARTED_AT and the
+        # last assertion would fail on elapsed time alone.
+        created = serve_drain.PROCESS_STARTED_AT - 25.0
         monkeypatch.setattr(
             psutil, "Process", lambda: SimpleNamespace(create_time=lambda: created)
         )
 
         assert serve_drain.process_started_at() == created
         startup = serve_drain.startup_seconds_now()
-        assert startup >= 25.0
+        assert startup >= 25.0  # time.time() - created = since_import + 25
         # The import-time constant is later than the real process start: that
         # gap is exactly what the 0.632 s figure left out.
         assert serve_drain.PROCESS_STARTED_AT > created
