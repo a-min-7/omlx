@@ -930,3 +930,49 @@ class TestServerWiring:
         assert r.status_code == 503
         assert r.json()["error"]["code"] == DRAIN_ERROR_CODE
         assert "retry-after" in r.headers
+
+
+class TestProcessStartClock:
+    """The startup clock must start at OS process creation (#202 finding).
+
+    At 576e21ee last_startup_seconds read 0.632 s because PROCESS_STARTED_AT
+    was captured at serve_drain import, which for ``omlx serve`` happens
+    after the heavy imports; the restarted process had been alive ~3.2 s
+    warm / ~25.6 s cold.
+    """
+
+    def test_process_clock_uses_the_os_creation_time_not_module_import(
+        self, monkeypatch
+    ):
+        import time
+
+        import psutil
+
+        created = time.time() - 25.0
+        monkeypatch.setattr(
+            psutil, "Process", lambda: SimpleNamespace(create_time=lambda: created)
+        )
+
+        assert serve_drain.process_started_at() == created
+        startup = serve_drain.startup_seconds_now()
+        assert startup >= 25.0
+        # The import-time constant is later than the real process start: that
+        # gap is exactly what the 0.632 s figure left out.
+        assert serve_drain.PROCESS_STARTED_AT > created
+
+    def test_process_clock_falls_back_when_creation_time_is_unavailable(
+        self, monkeypatch
+    ):
+        import psutil
+
+        class _NoProcess:
+            def __init__(self):
+                raise RuntimeError("process creation time unavailable")
+
+        monkeypatch.setattr(psutil, "Process", _NoProcess)
+
+        assert serve_drain.process_started_at() == serve_drain.PROCESS_STARTED_AT
+        assert serve_drain.startup_seconds_now() >= 0.0
+
+    def test_the_clock_is_not_later_than_this_module_import(self):
+        assert serve_drain.process_started_at() <= serve_drain.PROCESS_STARTED_AT

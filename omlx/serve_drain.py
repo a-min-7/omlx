@@ -50,8 +50,11 @@ RESTART_RESPAWN_ALLOWANCE_S = 15.0
 # a caller never multiplies a null.
 RESTART_STARTUP_FALLBACK_S = 60.0
 
-# Wall clock at import of the server module (uvicorn imports omlx.server:app
-# when the worker starts); the base of last_startup_seconds.
+# Fallback wall clock at import of this module. Only used when the OS process
+# creation time is unavailable: ``omlx serve`` imports omlx.server (and this
+# module) late, after the heavy imports, so this is seconds — not milliseconds
+# — after the process started (it read 0.632 s where the process was 3.2 s
+# old warm on the host; see process_started_at()).
 PROCESS_STARTED_AT = time.time()
 
 # The typed reason carried by every refusal and in-band abort of this drain.
@@ -119,6 +122,39 @@ def drain_grace_seconds() -> float:
         )
         return DEFAULT_RESTART_DRAIN_GRACE_S
     return value
+
+
+def process_started_at() -> float:
+    """Wall-clock time this process was created — the base of last_startup_seconds.
+
+    Uses psutil's ``create_time()``, the OS process start (what ``ps -o lstart``
+    shows). ``PROCESS_STARTED_AT`` is only the fallback when that is
+    unavailable: it is captured at import of this module, which for
+    ``omlx serve`` happens seconds after the process starts (after the heavy
+    imports), so measuring from it under-reported the startup — 0.632 s where
+    the restarted process had been alive ~3.2 s warm / ~25.6 s cold.
+    """
+    try:
+        import psutil
+
+        created = float(psutil.Process().create_time())
+        if math.isfinite(created) and created > 0:
+            return created
+    except Exception:  # noqa: BLE001 — a measurement fallback, never a failure
+        logger.debug(
+            "psutil process create time unavailable; using import time",
+            exc_info=True,
+        )
+    return PROCESS_STARTED_AT
+
+
+def startup_seconds_now() -> float:
+    """Seconds from OS process creation to now, never negative.
+
+    The value ``last_startup_seconds`` records when the pinned preload
+    completes — the full from-process-start figure the 202 reports.
+    """
+    return max(0.0, time.time() - process_started_at())
 
 
 class DrainState:

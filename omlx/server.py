@@ -253,11 +253,11 @@ from .exceptions import (
 )
 from .serve_drain import (
     DRAIN_ERROR_CODE,
-    PROCESS_STARTED_AT,
     DrainGateMiddleware,
     drain_error_content,
     get_drain,
     retry_after_seconds,
+    startup_seconds_now,
 )
 from .model_settings import (
     ModelSettings,
@@ -734,7 +734,7 @@ async def lifespan(app: FastAPI):
                 _server_state.pinned_preload_complete = True
                 # #202: the measured time from process start to /health-ready
                 # — the restart 202 reports it as last_startup_seconds.
-                get_drain().record_startup_seconds(time.time() - PROCESS_STARTED_AT)
+                get_drain().record_startup_seconds(startup_seconds_now())
 
         preload_task = asyncio.create_task(_preload_pinned())
 
