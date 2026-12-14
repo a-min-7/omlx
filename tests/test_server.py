@@ -1335,7 +1335,14 @@ class TestExposedProfileModels:
                         {"id": "dsv41", "config_model_type": "deepseek_v41"},
                         {"id": "oss", "config_model_type": "gpt_oss"},
                         {"id": "k2", "config_model_type": "k2_horizon"},
-                        {"id": "qwen4", "config_model_type": "qwen4_moe"},
+                        # Qwen4's values come from its tokenizer's own
+                        # declaration since #152, so the entry carries what
+                        # discovery read -- not a family list in the route.
+                        {
+                            "id": "qwen4",
+                            "config_model_type": "qwen4_moe",
+                            "reasoning_efforts": ["xhigh", "high", "low", "off"],
+                        },
                         {"id": "mistral5", "config_model_type": "mistral_large5"},
                     ]
                 }

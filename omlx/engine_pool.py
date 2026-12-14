@@ -403,7 +403,10 @@ class EngineEntry:
         None  # True when template supports preserve_thinking (Qwen 3.6+)
     )
     reasoning_efforts: list[str] | None = (
-        None  # Effort levels the template accepts (None = no effort)
+        # The values this model's own template accepts for reasoning_effort,
+        # in its declared order; "off" is one when the template takes it
+        # (#152). None = the template does not read reasoning_effort.
+        None
     )
     model_context_length: int | None = (
         None  # Declared context length from config.json (None if unknown)

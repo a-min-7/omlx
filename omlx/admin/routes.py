@@ -2506,10 +2506,15 @@ _OMLX_THINKING_TOGGLE_TYPES = ("deepseek_v4", "minimax_m3")
 
 
 def reasoning_levels(model_info: dict) -> list[str]:
-    """Return the chat reasoning slider stops, or [] when the model has none."""
+    """Return the chat reasoning slider stops, or [] when the model has none.
+
+    The effort values come from the model's own declaration (#152): the
+    tokenizer's ``apply_chat_template`` annotation, or the template text for
+    checkpoints that ship one. This function only orders them for a slider --
+    "off" first, then weakest to strongest -- so a model that declares its
+    values in another order still reads left to right as a slider should.
+    """
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
-    if model_type == "qwen4_moe":
-        return ["off", "low", "high", "xhigh"]
     if model_type == "mistral_large5":
         return ["low", "high", "max"]
     # K2 Horizon always thinks, so it has no "off" stop.
@@ -2530,9 +2535,19 @@ def reasoning_levels(model_info: dict) -> list[str]:
         efforts = model_info.get("reasoning_efforts")
         if efforts is not None and not efforts:
             efforts = list(REASONING_EFFORT_LEVELS)
+        if efforts:
+            # The declaration's order is the model's, not a preference; the
+            # slider wants "off", then ascending, and a value the ranking does
+            # not know is appended after the known ones in its declared order.
+            # The family lists above are already in slider order and are left
+            # alone.
+            ranked = [
+                level for level in ("off", *REASONING_EFFORT_LEVELS) if level in efforts
+            ]
+            efforts = ranked + [level for level in efforts if level not in ranked]
     levels = ["off"] if toggle and not forced else []
     if efforts:
-        levels += efforts
+        levels += [level for level in efforts if level not in levels]
     elif toggle:
         levels.append("on")
     return levels

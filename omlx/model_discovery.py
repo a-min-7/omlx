@@ -15,6 +15,7 @@ Supports:
 - Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1)
 """
 
+import ast
 import contextlib
 import json
 import logging
@@ -453,6 +454,11 @@ class DiscoveredModel:
     thinking_default: bool | None = None  # True if model thinks by default, False if not, None if unknown
     preserve_thinking_default: bool | None = None  # True when template supports preserve_thinking (Qwen 3.6+)
     reasoning_efforts: list[str] | None = None  # Template effort levels (None = no effort)
+    # #152: the values this model's own template accepts for
+    # reasoning_effort, in the order it declares them -- not a UI's order and
+    # not a strength ranking. "off" is a value here when the template takes
+    # it, even though other families use "off" as their thinking toggle; a
+    # levels-only view is the consumer's to derive.
     model_context_length: int | None = None  # Declared context length from config.json (None if unknown)
     source_type: str = "local"  # "local" or "hf_cache"
     source_repo_id: str | None = None  # HuggingFace repo id for cache-backed models
@@ -1127,14 +1133,150 @@ _EFFORT_NAME_CHECK = re.compile(r"reasoning_effort\s+(?:not\s+)?in\s+([A-Za-z_]\
 _DICT_KEY = re.compile(r"['\"]([^'\"]+)['\"]\s*:")
 
 
+def _declared_reasoning_effort(model_path: Path) -> list[str] | None:
+    """The effort values a checkpoint's own tokenizer accepts (#152).
+
+    Some checkpoints carry no chat template at all: they ship tokenizer code
+    instead (Qwen4's ``tokenization_qwen4.py``), and its
+    ``apply_chat_template`` names the accepted values in the parameter's
+    annotation --
+
+        reasoning_effort: Literal["xhigh", "high", "low", "off"] | None = None
+
+    -- which is the same signature the server passes ``reasoning_effort``
+    into, so it is the API's own source of truth rather than a second list.
+
+    The file is read as TEXT and parsed with ``ast``. It is never imported or
+    executed: a model repo is untrusted input, and a status field must not
+    become a code-execution path. A declaration this cannot read -- a Union
+    spelled some other way, or a computed value -- returns None, and the
+    caller falls back rather than guessing.
+    """
+    for name in sorted(model_path.glob("tokenization_*.py")):
+        try:
+            tree = ast.parse(name.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if node.name != "apply_chat_template":
+                continue
+            values = _literal_strings(_parameter_annotation(node, "reasoning_effort"))
+            if values:
+                return values
+    return None
+
+
+def _parameter_annotation(node: ast.AST, name: str) -> ast.expr | None:
+    """The annotation node of one parameter, or None."""
+    args = getattr(node, "args", None)
+    if args is None:
+        return None
+    positional = list(getattr(args, "posonlyargs", [])) + list(args.args)
+    for arg in positional + list(args.kwonlyargs):
+        if arg.arg == name:
+            return arg.annotation
+    return None
+
+
+_ANNOTATION_WRAPPERS = frozenset({"Union", "Optional"})
+
+
+def _subscript_name(node: ast.expr) -> str | None:
+    """The name of a subscript's value: ``Literal`` or ``typing.Literal``."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _slice_elements(node: ast.expr) -> list[ast.expr]:
+    """The elements of a subscript slice, wrapped or not."""
+    if isinstance(node, ast.Tuple):
+        return list(node.elts)
+    return [node]
+
+
+def _literal_strings(annotation: ast.expr | None) -> list[str]:
+    """The levels a ``Literal[...]`` annotation names, in source order.
+
+    Only elements of a ``Literal`` count. A string elsewhere in the
+    annotation is not a level: ``Annotated[Literal["low"], "docs"]`` must not
+    report "docs", and ``Literal["low"] | SomeEnum("x")`` must not report
+    "x". That is why this recurses over the annotation's structure instead of
+    walking it -- a walk is breadth-first, so the metadata string would have
+    come first and the declared ORDER, which this field is about, would break.
+
+    Left before right for ``X | Y``, elements in order for
+    ``Literal[...]``/``Union[...]``/``Optional[...]``, and the first argument
+    only for ``Annotated[type, metadata]``. Anything else yields ``[]``.
+    """
+    if annotation is None:
+        return []
+    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        return _unique(
+            _literal_strings(annotation.left) + _literal_strings(annotation.right)
+        )
+    if isinstance(annotation, ast.Subscript):
+        name = _subscript_name(annotation.value)
+        if name == "Literal":
+            return _unique(_literal_elements(annotation.slice))
+        if name == "Annotated":
+            elements = _slice_elements(annotation.slice)
+            # Annotated[type, metadata, ...]: only the type is the level set.
+            return _unique(_literal_strings(elements[0])) if elements else []
+        if name in _ANNOTATION_WRAPPERS:
+            found: list[str] = []
+            for element in _slice_elements(annotation.slice):
+                found.extend(_literal_strings(element))
+            return _unique(found)
+    return []
+
+
+def _literal_elements(node: ast.expr) -> list[str]:
+    """The strings named directly inside ``Literal[...]``, in order."""
+    if isinstance(node, ast.Constant):
+        return [node.value] if isinstance(node.value, str) else []
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return [
+            element.value
+            for element in node.elts
+            if isinstance(element, ast.Constant) and isinstance(element.value, str)
+        ]
+    return []
+
+
+def _unique(values: list[str]) -> list[str]:
+    seen: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen.append(value)
+    return seen
+
+
 def detect_reasoning_effort(
     model_path: Path, template_text: str | None = None
 ) -> list[str] | None:
-    """Return the effort levels the chat template accepts.
+    """Return the effort values this model's chat template accepts.
 
-    None means the template does not read ``reasoning_effort``. An empty list
-    means it reads the value but names none of the standard levels.
+    The checkpoint's own tokenizer code is read first (#152): when it ships
+    ``tokenization_*.py`` with an annotated ``apply_chat_template``, that is
+    what the server actually calls, and the template file may be absent. Only
+    then the template text, which is what most checkpoints ship.
+
+    The order is the model's declared order, not a preference, and ``"off"``
+    is included when the model accepts it -- this field says what the
+    template takes, not what a slider should show; a levels-only view is the
+    consumer's to derive.
+
+    None means neither source reads ``reasoning_effort``. An empty list means
+    it reads the value but names none of the standard levels.
     """
+    declared = _declared_reasoning_effort(model_path)
+    if declared is not None:
+        return declared
     if template_text is None:
         template_text = _read_chat_template_text(model_path)
     if not template_text or "reasoning_effort" not in template_text:
