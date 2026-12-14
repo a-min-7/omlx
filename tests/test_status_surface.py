@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""#91: one status shape in every state.
+"""#91/#86: one status shape in every state, and three fields that misled.
 
 #91: ``helper_status`` has two producers (the loaded model's manager and the
 copy made before it loads) plus an unloaded fallback, and their key sets
@@ -8,18 +8,27 @@ reader that looked before a load or after a stop saw none of them. Every
 state now carries the same stable keys, null where the state cannot know
 them, and all four routes return them.
 
+#86: ``last_prompt.seconds`` is the session's span, not the helper's share;
+a completed prompt says whether it was the session's first (cold); and the
+settings save -- the arm endpoint -- says whether it actually re-armed.
 """
 
+import copy
+import logging
 import threading
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from omlx.admin import routes as admin_routes
+from omlx.model_settings import ModelSettings
+from omlx.prefill_helper import manager as helper_manager
 from omlx.prefill_helper import routes as helper_routes
 from omlx.prefill_helper.manager import FilePrep, PrefillHelperManager
+from omlx.prefill_helper.session import PrefillHelperSession
 
 # The keys every state must carry (#91).
 _STABLE = {
@@ -193,3 +202,160 @@ class TestTheProducersCarryTheStableKeys:
         status = prep.status()
         assert status["node_id"] == "studio"
         assert status["since"] > 0
+
+
+def _session():
+    return PrefillHelperSession(
+        SimpleNamespace(info={}),
+        adapter=None,
+        lm=None,
+        layers=4,
+        name="helper",
+        work=[1.0] * 10,
+    )
+
+
+class TestTheLastPromptRow:
+    """#86: the span is the session's, and a cold row says so."""
+
+    def test_the_first_completed_prompt_is_cold_and_later_ones_are_not(self):
+        session = _session()
+        session.finish("r1", 13944, 10.881)
+        assert session.last_prompt["cold"] is True
+        assert session.last_prompt["tokens"] == 13944
+        assert session.last_prompt["seconds"] == 10.881
+        session.finish("r2", 13944, 10.721)
+        assert session.last_prompt["cold"] is False
+
+    def test_a_re_arm_makes_the_next_prompt_cold_again(self):
+        old, new = _session(), _session()
+        old.finish("r1", 100, 1.0)
+        old.finish("r2", 100, 1.0)
+        assert old.last_prompt["cold"] is False
+        # A re-arm builds a new session, so its first prompt is cold.
+        new.finish("r3", 100, 10.9)
+        assert new.last_prompt["cold"] is True
+
+    def test_a_prompt_that_falls_back_does_not_clear_the_marker(self):
+        session = _session()
+        session.drop("r1", "the accelerator was turned off")
+        assert session.last_prompt is None
+        session.finish("r2", 100, 10.9)
+        assert session.last_prompt["cold"] is True
+
+    def test_the_row_offers_no_per_stage_seconds(self):
+        session = _session()
+        session.finish("r1", 100, 7.5)
+        # The span is all the client reports; a helper-only or host-only
+        # share would be a number nothing measured (#86).
+        assert set(session.last_prompt) == {"tokens", "seconds", "at", "cold"}
+
+
+class TestTheArmEndpointSaysWhatItDid:
+    """#86: a re-POST of the same layers is a no-op, and says so."""
+
+    def test_an_unchanged_save_is_a_no_op_in_the_response_and_the_log(self, caplog):
+        change = admin_routes._arming_change(("wangfu", 24), "wangfu", 24)
+        assert change["action"] == "unchanged"
+        assert change["re_arm_requested"] is False
+        assert change["before"] == change["after"] == {"node_id": "wangfu", "layers": 24}
+        manager = MagicMock()
+        manager.settings_file = None
+        with caplog.at_level(logging.INFO):
+            admin_routes._log_arming_save(
+                "m",
+                ("wangfu", 24),
+                SimpleNamespace(
+                    prefill_helper_node_id="wangfu", prefill_helper_layers=24
+                ),
+                manager,
+            )
+        assert "arming changed by settings save" not in caplog.text
+
+    def test_a_changed_layer_count_names_both_sides(self):
+        change = admin_routes._arming_change(("wangfu", 24), "wangfu", 12)
+        assert change["action"] == "changed"
+        assert change["re_arm_requested"] is True
+        assert change["before"] == {"node_id": "wangfu", "layers": 24}
+        assert change["after"] == {"node_id": "wangfu", "layers": 12}
+
+    def test_arming_and_unarming_have_their_own_actions(self):
+        armed = admin_routes._arming_change((None, None), "wangfu", None)
+        assert armed["action"] == "armed" and armed["re_arm_requested"] is True
+        # A node with no fixed count is Auto, #79's documented mode.
+        assert armed["after"] == {"node_id": "wangfu", "layers": "auto"}
+        unarmed = admin_routes._arming_change(("wangfu", 12), None, None)
+        assert unarmed["action"] == "unarmed"
+        assert unarmed["re_arm_requested"] is False
+
+    def test_a_save_the_adapter_cannot_serve_is_a_drop_not_an_unarm(self):
+        change = admin_routes._arming_change(
+            ("wangfu", 12), None, 12, "the model's stage adapter does not serve the helper"
+        )
+        assert change["action"] == "dropped"
+        assert change["re_arm_requested"] is False
+
+
+def _failed_entry_pool():
+    from omlx.engine_pool import EngineEntry, EnginePool
+
+    pool = EnginePool()
+    entry = EngineEntry(
+        model_id="ling",
+        model_path="/tmp/ling",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1,
+    )
+    pool._entries["ling"] = entry
+    return pool
+
+
+async def _save(pool, settings, request):
+    manager = MagicMock()
+    manager.get_settings.return_value = copy.deepcopy(settings)
+    manager.set_settings.side_effect = lambda _, updated: settings.__dict__.update(
+        updated.__dict__
+    )
+    with (
+        patch("omlx.admin.routes._get_engine_pool", return_value=pool),
+        patch("omlx.admin.routes._get_settings_manager", return_value=manager),
+        patch("omlx.admin.routes._get_server_state", return_value=MagicMock()),
+        patch.object(admin_routes, "prepare_prefill_helper"),
+        patch.object(admin_routes, "release_prefill_helper"),
+    ):
+        return await admin_routes.update_model_settings("ling", request, is_admin=True)
+
+
+class TestTheSaveResponse:
+    @pytest.mark.asyncio
+    async def test_re_posting_the_same_layers_reports_a_no_op(self):
+        pool = _failed_entry_pool()
+        settings = ModelSettings(prefill_helper_node_id="m5", prefill_helper_layers=24)
+        result = await _save(
+            pool, settings, admin_routes.ModelSettingsRequest(prefill_helper_layers=24)
+        )
+        change = result["prefill_helper_arming_change"]
+        assert change["action"] == "unchanged"
+        assert change["re_arm_requested"] is False
+
+    @pytest.mark.asyncio
+    async def test_a_changed_layer_count_reports_the_re_arm(self):
+        pool = _failed_entry_pool()
+        settings = ModelSettings(prefill_helper_node_id="m5", prefill_helper_layers=24)
+        result = await _save(
+            pool, settings, admin_routes.ModelSettingsRequest(prefill_helper_layers=12)
+        )
+        change = result["prefill_helper_arming_change"]
+        assert change["action"] == "changed"
+        assert change["re_arm_requested"] is True
+        assert change["before"]["layers"] == 24 and change["after"]["layers"] == 12
+
+    @pytest.mark.asyncio
+    async def test_a_save_that_does_not_touch_the_helper_reports_nothing(self):
+        pool = _failed_entry_pool()
+        settings = ModelSettings(prefill_helper_node_id="m5", prefill_helper_layers=24)
+        result = await _save(
+            pool, settings, admin_routes.ModelSettingsRequest(temperature=0.3)
+        )
+        assert result["prefill_helper_arming_change"] is None

@@ -3199,6 +3199,56 @@ def _silent_null(
     return None
 
 
+def _arming_values(node: str | None, layers: int | None) -> dict[str, Any]:
+    """A model's arming in #79's vocabulary: ``layers`` is "auto" for Auto."""
+    node = node or None
+    return {"node_id": node, "layers": "auto" if (node and layers is None) else layers}
+
+
+def _arming_change(
+    before: tuple[str | None, int | None],
+    after_node: str | None,
+    after_layers: int | None,
+    silent_null_reason: str | None = None,
+) -> dict[str, Any]:
+    """What a settings save did to a model's arming, in one vocabulary (#86).
+
+    The settings save is the arm endpoint, and it used to answer identically
+    whether it had re-armed the helper or changed nothing -- so a caller
+    could neither confirm a re-arm nor learn that re-POSTing the same layers
+    is a no-op (a wedged helper cannot be recovered that way; POST retry is
+    the recovery). ``action`` is the answer, and ``re_arm_requested`` the one
+    consequence: false exactly when the arming did not change; true means a
+    (re)start is due -- now if the model is loaded, at its next load
+    otherwise.
+
+    ``action`` is one of ``unchanged`` (nothing to restart), ``armed`` (no
+    node before, one now), ``changed`` (a different node or layer count), or
+    ``unarmed`` (the node was cleared); ``dropped`` is the silent-null save
+    #79 names. Values follow #79 (``node_id``/``layers``, ``"auto"`` for a
+    node with no fixed count), so ``after`` compares directly with the model
+    entry's ``prefill_helper_arming``.
+    """
+    before_values = _arming_values(*before)
+    after_values = _arming_values(after_node, after_layers)
+    if silent_null_reason is not None:
+        action, re_arm = "dropped", False
+    elif before_values == after_values:
+        action, re_arm = "unchanged", False
+    elif after_values["node_id"] is None:
+        action, re_arm = "unarmed", False
+    elif before_values["node_id"] is None:
+        action, re_arm = "armed", True
+    else:
+        action, re_arm = "changed", True
+    return {
+        "action": action,
+        "re_arm_requested": re_arm,
+        "before": before_values,
+        "after": after_values,
+    }
+
+
 def _log_arming_save(
     model_id: str,
     before: tuple[str | None, int | None],
@@ -3214,13 +3264,21 @@ def _log_arming_save(
     line never fires for it -- and a save that includes the node field on a
     model whose stage adapter does not serve the helper clears the node with
     no word at all. Both are logged here; an unchanged save logs nothing.
+
+    The action comes from ``_arming_change``, the same function the save
+    response reports (#86), so the log and the response cannot disagree
+    about whether anything was re-armed.
     """
-    node_after = after.prefill_helper_node_id or None
-    layers_after = after.prefill_helper_layers
+    change = _arming_change(
+        before,
+        after.prefill_helper_node_id,
+        after.prefill_helper_layers,
+        silent_null_reason if silent_null else None,
+    )
     settings_name = getattr(
         getattr(settings_manager, "settings_file", None), "name", None
     ) or "model_settings.json"
-    if silent_null:
+    if change["action"] == "dropped":
         logger.warning(
             "arming dropped for %s: %s lost its helper (node %s -> none; "
             "%s, file mtime %s)",
@@ -3231,16 +3289,18 @@ def _log_arming_save(
             _settings_file_mtime(settings_manager),
         )
         return
-    if (node_after, layers_after) == before:
+    if change["action"] == "unchanged":
         return
     logger.info(
         "prefill helper: arming changed by settings save for %s: node %s -> %s, "
         "layers %s -> %s (%s, file mtime %s)",
         model_id,
-        before[0] or "none",
-        node_after or "none",
-        before[1] if before[1] is not None else "auto",
-        layers_after if layers_after is not None else ("auto" if node_after else "none"),
+        change["before"]["node_id"] or "none",
+        change["after"]["node_id"] or "none",
+        change["before"]["layers"]
+        if change["before"]["layers"] is not None
+        else "none",
+        change["after"]["layers"] if change["after"]["layers"] is not None else "none",
         settings_name,
         _settings_file_mtime(settings_manager),
     )
@@ -3274,6 +3334,9 @@ async def update_model_settings(
 
     Returns:
         JSON response with success status and updated settings.
+        ``prefill_helper_arming_change`` says what the save did to the Prefill
+        Accelerator arming -- ``unchanged`` is a no-op, not a recovery (#86)
+        -- or null when the save did not touch the helper.
 
     Raises:
         HTTPException: 401 if not authenticated, 404 if model not found.
@@ -3983,12 +4046,22 @@ async def update_model_settings(
     if not _oq_a8_kernels_available():
         # A8 here reaches only the helper's layers.
         helper_fields |= {"a8_prefill_enabled", "a8_prefill_min_tokens"}
+    # What this save did to the arming, for the response body (#86). None
+    # when the save did not touch the helper, so a caller reads "not in this
+    # save" rather than "nothing happened".
+    arming_change = None
     if helper_fields & set(sent):
         if hasattr(entry.engine, "configure_prefill_helper"):
             # Applied to the loaded model in place; no reload.
             entry.engine.configure_prefill_helper(current_settings)
         else:
             prepare_prefill_helper(entry, current_settings)
+        arming_change = _arming_change(
+            arming_before,
+            current_settings.prefill_helper_node_id,
+            current_settings.prefill_helper_layers,
+            silent_null_reason,
+        )
         _log_arming_save(
             model_id,
             arming_before,
@@ -4077,6 +4150,11 @@ async def update_model_settings(
         "auto_unloaded": auto_unloaded,
         "auto_reloaded": auto_reloaded,
         "reload_deferred": reload_deferred,
+        # #86: whether this save re-armed the helper, in #79's vocabulary.
+        # ``unchanged`` means the same configuration was re-POSTed and
+        # nothing was restarted -- a wedged helper is recovered by POST
+        # retry, not by re-applying its settings.
+        "prefill_helper_arming_change": arming_change,
     }
 
 

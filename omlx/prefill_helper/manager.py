@@ -1026,9 +1026,11 @@ class PrefillHelperManager:
     def status(self) -> dict[str, Any]:
         """The manager's state, with the measured fields a ready session has.
 
-        ``helper_status`` in routes.py makes these four keys present in every
-        state, null where a state cannot know them, so a reader does not
-        switch on the state to find them (#91).
+        ``last_prompt.seconds`` is the session's prefill span, not the
+        helper's share of it, and ``cold`` marks the session's first
+        completed prompt (#86). ``helper_status`` in routes.py makes these
+        keys present in every state, null where a state cannot know them, so
+        a reader does not switch on the state to find them (#91).
         """
         with self._lock:
             status = _with_time_left(dict(self._status))

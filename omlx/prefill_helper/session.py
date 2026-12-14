@@ -68,6 +68,9 @@ class PrefillHelperSession:
     fixed_layers: int | None = None
     min_tokens: int = MIN_TOKENS
     last_error: str | None = None
+    # The last prompt this session completed (``finish``): its tokens, the
+    # span it took, and whether it was the session's first. See ``finish``
+    # for why the span is not the helper's share (#86).
     last_prompt: dict[str, Any] | None = None
     # Why the most recent request fell back to this Mac, and how many have
     # since the session started. The log line is easy to miss; the status
@@ -241,13 +244,31 @@ class PrefillHelperSession:
         return HelperPrefill(self, job, list(grid), layers, capture)
 
     def finish(self, request_id: str, tokens: int, seconds: float) -> None:
+        """Record the prompt this session just completed (#86).
+
+        ``seconds`` is the span from the request starting its prefill on this
+        Mac to its last chunk arriving -- the interval the client's TTFT
+        covers. It is NOT the helper's share of that span: the split's two
+        halves cannot be separated from what the client reports, so this
+        field does not decompose them, and reading it as the host's cost
+        under-counts the host by the whole helper leg.
+
+        ``cold`` is True for the first completed prompt after the session
+        started -- an arm, a re-arm with a different configuration, or a
+        retry after a stop or an offline period, since any start builds a new
+        session -- and False for every later one in that session. Only a
+        completed prompt clears it: one that falls back to this Mac never
+        reaches here, so it leaves the marker where it was.
+        """
         with self._lock:
             self._jobs.pop(request_id, None)
-        self.last_prompt = {
-            "tokens": tokens,
-            "seconds": seconds,
-            "at": time.time(),
-        }
+            cold = self.last_prompt is None
+            self.last_prompt = {
+                "tokens": tokens,
+                "seconds": seconds,
+                "at": time.time(),
+                "cold": cold,
+            }
 
     def drop(self, request_id: str, reason: str) -> None:
         with self._lock:
