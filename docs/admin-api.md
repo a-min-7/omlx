@@ -29,7 +29,7 @@ curl -H "Authorization: Bearer $OMLX_API_KEY" http://127.0.0.1:8000/admin/api/st
 | `GET /admin/api/server-info` | Host, port, and server aliases |
 | `GET /admin/api/global-settings` | All global settings |
 | `GET /admin/api/global-settings/defaults` | Default values for the settings form |
-| `POST /admin/api/global-settings` | Partial update with flat fields, for example `{"max_concurrent_requests": 16}`. `runtime_applied` in the response lists the changes that took effect without a restart |
+| `POST /admin/api/global-settings` | Partial update with flat fields, for example `{"max_concurrent_requests": 16}`. `runtime_applied` in the response lists the changes that took effect without a restart; `restart_required` lists the keys just saved that only take effect at the next start (host, port, TLS, `distributed_inference_enabled`, `mcp_config`, `initial_cache_blocks`), and `message` names them too |
 | `POST /admin/api/server/restart` | Restart, only when the server runs under a supervisor (the macOS app or `brew services`) |
 | `POST /admin/api/sub-keys`, `DELETE /admin/api/sub-keys` | Create or remove sub keys |
 

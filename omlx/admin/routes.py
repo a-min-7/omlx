@@ -5650,6 +5650,34 @@ def _global_settings_response(global_settings):
     }
 
 
+# Settings the running server read once at start, so a save persists them and
+# nothing takes effect until the next start (#87). Each entry carries a
+# witness -- "file.py:function", the code that reads the setting at start --
+# because the set is a claim and a claim needs a witness. A SYMBOL, not a line
+# number: a line rots the moment somebody edits above it, and a stale line
+# still reads plausibly enough that a reader following it finds a different
+# mechanism (t4's F1 on the first version cited init_server's auth check for
+# the bind, and the env-var override for initial_cache_blocks). The test below
+# finds the function in that file and asserts it reads the setting.
+#
+# Everything else either applies at save (the route appends it to
+# runtime_applied) or is read per request from the settings record. A field
+# may not be in this set without a witness here, and
+# test_no_request_field_is_left_unhandled fails if a new field is added to
+# GlobalSettingsRequest and never handled at all.
+_RESTART_ONLY_SETTINGS: dict[str, str] = {
+    "host": "cli.py:serve_command",
+    "port": "cli.py:serve_command",
+    "tls_enabled": "cli.py:serve_command",
+    "tls_port": "cli.py:serve_command",
+    "tls_cert_file": "cli.py:serve_command",
+    "tls_key_file": "cli.py:serve_command",
+    "distributed_inference_enabled": "server.py:init_server",
+    "mcp_config": "server.py:lifespan",
+    "initial_cache_blocks": "settings.py:to_scheduler_config",
+}
+
+
 @router.post("/api/global-settings")
 async def update_global_settings(
     request: GlobalSettingsRequest,
@@ -6961,13 +6989,24 @@ async def update_global_settings(
             logger.warning("Claude Desktop auto-config failed: %s", exc)
             claude_desktop_result = {"applied": False, "error": str(exc)}
 
-    # Build response message
+    # Build response message. A save that includes a setting the running
+    # server only reads at start says so (#87): the feature it enables stays
+    # dark until the next start, and a green "saved" is the wrong answer for
+    # an operator who is about to wonder why nothing happened.
+    restart_required = sorted(
+        name for name in request.model_fields_set if name in _RESTART_ONLY_SETTINGS
+    )
     message = "Settings saved successfully."
+    if restart_required:
+        message += f" Restart required for: {', '.join(restart_required)}."
 
     return {
         "success": True,
         "message": message,
         "runtime_applied": runtime_applied,
+        # The complement of runtime_applied, named rather than implied: the
+        # keys just saved that no start after this one will apply (#87).
+        "restart_required": restart_required,
         "claude_desktop": claude_desktop_result,
     }
 
