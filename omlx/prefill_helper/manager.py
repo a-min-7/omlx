@@ -469,7 +469,18 @@ class FilePrep:
     def _set(self, state: str, **fields: Any) -> None:
         with self._lock:
             keep = {k: self._status[k] for k in ("name", "link") if k in self._status}
-            self._status = {"state": state, "node_id": self.node_id, **keep, **fields}
+            # ``since`` too: the status surface promises it in every state
+            # (#91), and how long a copy has been connecting is the same
+            # question as how long a helper has been stopped. Stamped last,
+            # as the manager does, so a field of that name would be ignored
+            # rather than let the clock be forged.
+            self._status = {
+                "state": state,
+                "node_id": self.node_id,
+                **keep,
+                **fields,
+                "since": time.time(),
+            }
 
     def _ask(self, **fields: Any) -> None:
         self._set("needs_files", **fields)
@@ -1013,6 +1024,12 @@ class PrefillHelperManager:
         return session.client.job_count()
 
     def status(self) -> dict[str, Any]:
+        """The manager's state, with the measured fields a ready session has.
+
+        ``helper_status`` in routes.py makes these four keys present in every
+        state, null where a state cannot know them, so a reader does not
+        switch on the state to find them (#91).
+        """
         with self._lock:
             status = _with_time_left(dict(self._status))
         session = self._session
@@ -1033,7 +1050,17 @@ class PrefillHelperManager:
     def _set(self, state: str, **fields: Any) -> None:
         with self._lock:
             keep = {k: self._status[k] for k in ("name", "link") if k in self._status}
-            self._status = {"state": state, **keep, **fields, "since": time.time()}
+            # node_id in every state, not only the ones that pass it (#91):
+            # the status surface promises it, and "off"/"error"/"offline" used
+            # to drop it, so a reader had to guard on the state to find out
+            # which Mac the helper was configured for.
+            self._status = {
+                "state": state,
+                "node_id": self.node_id,
+                **keep,
+                **fields,
+                "since": time.time(),
+            }
 
     def _run(self) -> None:
         attempt, wanted = 0, False

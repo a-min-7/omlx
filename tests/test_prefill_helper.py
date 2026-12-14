@@ -1523,12 +1523,24 @@ def test_routes_report_status_forward_actions_and_stop_lending(tmp_path, monkeyp
     app.include_router(helper_routes.router)
     client = TestClient(app)
     base = "/admin/api/prefill-helper"
-    assert client.get(f"{base}/models/idle").json() == {"state": "unloaded"}
+    # The health fields are present, null, before anything is known (#91).
+    unloaded = client.get(f"{base}/models/idle").json()
+    assert set(unloaded) == {
+        "state",
+        "node_id",
+        "since",
+        "layers",
+        "last_prompt",
+        "out_of_memory",
+        "fallbacks",
+    }
+    assert unloaded["state"] == "unloaded"
+    assert unloaded["layers"] is None and unloaded["last_prompt"] is None
     assert client.get(f"{base}/models/loaded").json()["state"] == "needs_files"
     assert client.post(f"{base}/models/loaded/copy").status_code == 200
     assert client.post(f"{base}/models/idle/copy").status_code == 409
     # Without a saved helper there is nothing to check.
-    assert client.post(f"{base}/models/idle/check").json() == {"state": "unloaded"}
+    assert client.post(f"{base}/models/idle/check").json() == unloaded
     assert client.post(f"{base}/models/loaded/reboot").status_code == 404
     assert calls == ["copy"]
 

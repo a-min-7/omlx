@@ -84,13 +84,56 @@ def prepare_unloaded(entry: Any, settings: Any) -> None:
     )
 
 
-def helper_status(entry: Any) -> dict | None:
-    """The loaded model's helper, else the copy made before it loads."""
+# The keys every state carries (#91). A reader that looks before the model
+# loads -- exactly when a lost arming matters -- otherwise meets a different
+# dict per state: the manager adds its measured fields only while ``ready``,
+# the copy has none of them, and the unloaded fallback had only a state.
+# Present in every state, null where the state cannot know them.
+_STABLE_STATUS_KEYS = (
+    "node_id",
+    "since",
+    "layers",
+    "last_prompt",
+    "out_of_memory",
+    "fallbacks",
+)
+
+
+def helper_status(entry: Any) -> dict:
+    """The helper's status for one model, in the same shape in every state (#91).
+
+    Two producers write it: the loaded model's ``PrefillHelperManager`` and
+    the ``FilePrep`` copy made before it loads. Their key sets differ -- the
+    manager adds ``layers``, ``last_prompt``, ``out_of_memory`` and
+    ``fallbacks`` only while ``state == "ready"``, and rewrites the state to
+    ``working`` while a job runs -- so a reader that looks before the load,
+    or after a stop, got none of the health fields at all.
+
+    Stable in every state: ``state``, ``node_id``, ``since`` and those four
+    health fields, null where the state cannot know them. ``node_id`` is the
+    Mac this process's helper session runs on, not the saved intent -- that
+    is ``prefill_helper_arming`` on the model entry -- and null means no
+    session exists here.
+
+    State-dependent by design, because only some states have them:
+    ``name``/``link`` (the paired Mac, once known), ``held``/``bytes``/
+    ``free`` (a copy's layer count and that Mac's disk figures),
+    ``seconds_left`` (while copying), ``device``/``memory``/``on_battery``
+    (reported by the helper once ready), ``reason``/``displaced`` (a stop or
+    an offline period).
+    """
     manager = getattr(entry.engine, "prefill_helper", None)
+    prep = None if manager is not None else file_prep(entry.model_path)
+    status: dict[str, Any]
     if manager is not None:
-        return manager.status()
-    prep = file_prep(entry.model_path)
-    return prep.status() if prep is not None else None
+        status = manager.status()
+    elif prep is not None:
+        status = prep.status()
+    else:
+        status = {"state": "unloaded"}
+    for key in _STABLE_STATUS_KEYS:
+        status.setdefault(key, None)
+    return status
 
 
 def _candidate(device: dict[str, Any], model_path: str, adapter: Any) -> dict:
@@ -307,7 +350,7 @@ async def delete_copy(node_id: str, name: str) -> dict:
 
 @router.get("/models/{model_id}")
 async def model_status(model_id: str) -> dict:
-    return helper_status(_entry(model_id)) or {"state": "unloaded"}
+    return helper_status(_entry(model_id))
 
 
 @router.post("/models/{model_id}/{action}")
@@ -321,7 +364,9 @@ async def model_action(model_id: str, action: str) -> dict:
             {"copy": manager.copy_files, "retry": manager.retry, "stop": manager.stop}[
                 action
             ]()
-        return manager.status()
+        # The same serializer as the GET, so the action's body has the same
+        # shape as the status before and after it (#91).
+        return helper_status(entry)
     prep = file_prep(entry.model_path)
     if action == "check":
         # Whether a saved helper already has the files; nothing is copied.
@@ -335,7 +380,7 @@ async def model_action(model_id: str, action: str) -> dict:
                 getattr(settings, "prefill_helper_layers", None),
                 check_only=True,
             )
-        return helper_status(entry) or {"state": "unloaded"}
+        return helper_status(entry)
     if prep is None:
         raise HTTPException(
             status_code=409, detail="Load the model to use the Prefill Accelerator."
@@ -346,7 +391,7 @@ async def model_action(model_id: str, action: str) -> dict:
         prep.cancel()
     else:
         prepare(entry.model_path, prep.adapter, prep.node_id, prep.layers, restart=True)
-    return helper_status(entry) or {"state": "unloaded"}
+    return helper_status(entry)
 
 
 @router.get("/lending")
