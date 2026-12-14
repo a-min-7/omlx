@@ -43,6 +43,7 @@ from .exceptions import (
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
+    ServerDrainingError,
     describe_ceiling_binding,
 )
 from .model_registry import get_registry
@@ -202,6 +203,8 @@ def _raise_request_output_error(output: RequestOutput) -> None:
         )
     if output.error_code in ("model_unloading", "admin_abort"):
         raise RequestAbortedError(output.error, request_id=output.request_id)
+    if output.error_code == "server_draining":
+        raise ServerDrainingError(output.error or "Server is restarting")
     raise RuntimeError(output.error)
 
 
@@ -983,6 +986,7 @@ class EngineCore:
         *,
         reason: str | None = None,
         error_code: str | None = None,
+        keep_cache: bool = False,
     ) -> int:
         """Abort all active requests without stopping the engine.
 
@@ -990,6 +994,11 @@ class EngineCore:
         for deferred abort in the scheduler. Cleanup is handled by
         the consumer (stream_outputs/generate). Without an explicit reason,
         preserve the memory-pressure error used by the process enforcer.
+
+        ``keep_cache`` stores the prompt-boundary snapshot before the abort,
+        as ``abort_request`` does for a client cancel, so a retry resumes
+        near where it stopped. The restart drain (#202) passes True; the
+        memory-pressure callers leave it False.
         """
         from .utils.proc_memory import get_phys_footprint
 
@@ -1047,7 +1056,7 @@ class EngineCore:
         ceiling_label = f"{binding} ceiling" if binding != "effective" else "ceiling"
         for rid in request_ids:
             request = requests.get(rid)
-            self.scheduler.abort_request(rid)
+            self.scheduler.abort_request(rid, keep_cache=keep_cache)
             collector = self._output_collectors.get(rid)
             if collector is not None:
                 phase = (

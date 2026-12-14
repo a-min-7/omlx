@@ -271,6 +271,18 @@ class RequestAbortedError(RequestError):
     pass
 
 
+class ServerDrainingError(OMLXError):
+    """Request aborted because the server is draining for a restart (#202).
+
+    Raised when the drain grace expires with the request still in flight.
+    The server layer maps it to HTTP 503 + Retry-After with code
+    ``server_draining`` while response headers are not committed, and to a
+    typed in-band error event on generators whose status is already sent.
+    """
+
+    pass
+
+
 class BatchingError(SchedulerError):
     """
     Error during batch processing.

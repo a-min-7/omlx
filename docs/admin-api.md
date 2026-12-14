@@ -30,7 +30,7 @@ curl -H "Authorization: Bearer $OMLX_API_KEY" http://127.0.0.1:8000/admin/api/st
 | `GET /admin/api/global-settings` | All global settings |
 | `GET /admin/api/global-settings/defaults` | Default values for the settings form |
 | `POST /admin/api/global-settings` | Partial update with flat fields, for example `{"max_concurrent_requests": 16}`. `runtime_applied` in the response lists the changes that took effect without a restart; `restart_required` lists the keys just saved that only take effect at the next start (host, port, TLS, `distributed_inference_enabled`, `mcp_config`, `initial_cache_blocks`), and `message` names them too |
-| `POST /admin/api/server/restart` | Restart, only when the server runs under a supervisor (the macOS app or `brew services`) |
+| `POST /admin/api/server/restart` | Restart, only when the server runs under a supervisor (the macOS app or `brew services`). Drains in-flight requests first — see [Restart drain](#restart-drain) |
 | `POST /admin/api/sub-keys`, `DELETE /admin/api/sub-keys` | Create or remove sub keys |
 
 ### Status and logs
@@ -103,6 +103,16 @@ Send `X-oMLX-Cache: off` on the same endpoints to skip both reading and writing 
 | `/admin/api/bench/ane-tune/...` | ANE prefill tuning |
 
 Cluster endpoints are described in [distributed-cluster.md](experimental/distributed-cluster.md), and the Prefill Accelerator endpoints in [prefill-accelerator.md](experimental/prefill-accelerator.md).
+
+## Restart drain
+
+`POST /admin/api/server/restart` drains before it dies (#202). It raises a process drain flag, returns 202, and waits until the admitted inference requests finish or `OMLX_RESTART_DRAIN_GRACE_S` seconds (default 180) have passed; only then does it send itself SIGTERM. `OMLX_RESTART_DRAIN_GRACE_S=0` restores the pre-#202 behaviour (SIGTERM 0.5 s after the 202).
+
+- **202 body.** `{"status": "restarting", "supervisor": "launchd", "drain": {...}, "last_startup_seconds": 24.8}`. `drain` is the same object `/health` carries: `active`, `reason`, `phase` (`draining`, then `aborting` once the grace expires), `in_flight`, `grace_seconds`, `started_at`, `deadline_at`. `last_startup_seconds` is the measured time from this process's start to `/health` healthy — the duration after which a restarted server accepts work again; it excludes the supervisor's respawn delay (launchd `ThrottleInterval` 15 s on the host, where restart to "Server initialized" measures 38.7–41.8 s) and is `null` until the first pinned preload completes. A caller that needs a number before that uses the server's `RESTART_STARTUP_FALLBACK_S` (60 s).
+- **During the drain, new inference requests get `503`** with `Retry-After: <seconds>` (remaining drain + `last_startup_seconds` or that 60 s fallback + `RESTART_RESPAWN_ALLOWANCE_S` 15 s) and `code: "server_draining"` in the error body — every POST under `/v1/` plus `POST /tokenize` / `POST /detokenize`. `/health`, GET `/v1/models*`, `/admin/*` and the web UI keep answering.
+- **At the grace deadline** the requests still in flight are aborted with the same `server_draining` code. Streams whose 200 is already sent get it in-band (an error chunk / error event / `response.failed`); non-streaming responses still in their 2 s keepalive window get it in the JSON body; only a request whose headers are not committed gets the typed 503 + `Retry-After`. The prompt-boundary snapshot is stored (`keep_cache=True`), so a retry resumes near where it stopped.
+- **`/health`** carries `drain` (unauthenticated, additive): `active` is false at rest; while draining, `active` true and `in_flight` live, with HTTP 200 and `status: "healthy"` unchanged — the server is still serving the requests it admitted. A deploy script waiting for a restart should wait for a changed `pid`, `status == "healthy"` and `drain.active == false`.
+- **Not covered:** a SIGTERM that does not come from this route (`launchctl kickstart -k`, `kill`, the Mac app's Stop, Ctrl-C) still goes through uvicorn's 5 s graceful timeout, and realtime WebSockets are not gated or counted.
 
 ## Long-running tasks
 

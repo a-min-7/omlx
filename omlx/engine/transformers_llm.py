@@ -1275,8 +1275,14 @@ class TransformersEngineCore(EngineCore):
         *,
         reason: str | None = None,
         error_code: str | None = None,
+        keep_cache: bool = False,
     ) -> int:
-        """Abort every unfinished request, by default for memory pressure."""
+        """Abort every unfinished request, by default for memory pressure.
+
+        ``keep_cache`` is accepted for the shared call signature the restart
+        drain uses (#202); this engine's runner abort has no prompt-boundary
+        snapshot store to keep, so it has no effect here.
+        """
         message = reason or "Request aborted: process memory limit exceeded"
         request_ids = [
             request_id

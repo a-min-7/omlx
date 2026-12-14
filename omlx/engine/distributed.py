@@ -2113,6 +2113,7 @@ raise SystemExit(2)
         *,
         reason: str | None = None,
         error_code: str | None = None,
+        keep_cache: bool = False,
     ) -> int:
         """Abort everything in flight and confirm the backend drained.
 
@@ -2124,6 +2125,10 @@ raise SystemExit(2)
         client, disconnecting every rank-zero handler. Then wait — bounded —
         for both the coordinator counter and rank-side telemetry to report
         zero active requests instead of trusting the client close (G5).
+
+        ``keep_cache`` is accepted for the shared call signature the restart
+        drain uses (#202); the cluster path has no local prompt-boundary
+        cache store, so it has no effect here.
         """
 
         self.reap_orphaned_generators()

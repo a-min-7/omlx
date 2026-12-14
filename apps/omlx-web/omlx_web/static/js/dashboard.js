@@ -4295,15 +4295,40 @@
                     return;
                 }
 
+                // #202: the server drains in-flight requests (up to
+                // drain.grace_seconds) before it self-terminates, and reports
+                // the measured startup that follows. Budget the poll from the
+                // 202 instead of a fixed 60 s a legitimate drain would outrun.
+                // The fallbacks match the server's RESTART_STARTUP_FALLBACK_S
+                // and RESTART_RESPAWN_ALLOWANCE_S.
+                let drainGraceSeconds = 0;
+                let startupSeconds = 60;
+                const respawnAllowanceSeconds = 15;
+                try {
+                    const data = await response.json();
+                    const graceValue = data && data.drain ? data.drain.grace_seconds : null;
+                    if (graceValue !== null && graceValue !== undefined
+                        && Number.isFinite(Number(graceValue))) {
+                        drainGraceSeconds = Number(graceValue);
+                    }
+                    const startupValue = data ? data.last_startup_seconds : null;
+                    if (startupValue !== null && startupValue !== undefined
+                        && Number.isFinite(Number(startupValue))) {
+                        startupSeconds = Number(startupValue);
+                    }
+                } catch (e) { /* keep the conservative fallbacks */ }
+
                 this.restartServer = {
                     status: 'waiting',
                     message: window.t('settings.server.restart_status_waiting'),
                 };
-                this._restartServerPoll();
+                this._restartServerPoll(
+                    (drainGraceSeconds + startupSeconds + respawnAllowanceSeconds + 60) * 1000
+                );
             },
 
-            _restartServerPoll() {
-                const deadline = Date.now() + 60000;  // 60s max wait
+            _restartServerPoll(maxWaitMs = 60000) {
+                const deadline = Date.now() + maxWaitMs;
                 let sawDownAt = 0;
                 const tick = async () => {
                     if (Date.now() > deadline) {

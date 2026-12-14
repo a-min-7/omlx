@@ -118,6 +118,13 @@ from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.manager import release_helper as release_prefill_helper
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
+from ..serve_drain import (
+    DRAIN_ERROR_CODE,
+    DRAIN_REASON_RESTART,
+    PHASE_ABORTING,
+    drain_grace_seconds,
+    get_drain,
+)
 from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
@@ -5186,15 +5193,130 @@ def _schedule_self_terminate(delay: float = 0.5) -> None:
     asyncio.get_running_loop().call_later(delay, _kill)
 
 
+# #202: how long the drain lets the abort's in-band error output be written
+# before the process takes the SIGTERM. Not a grace — the grace has already
+# expired — only the settle that lets the abort reach the client.
+_DRAIN_ABORT_SETTLE_S = 2.0
+_DRAIN_ABORT_REASON = (
+    "oMLX is restarting: this request exceeded the drain grace and was "
+    "aborted; retry shortly."
+)
+
+
+def _engine_abort_accepts_keep_cache(abort_all) -> bool:
+    """True when an engine's abort_all_requests takes keep_cache (or **kwargs)."""
+    try:
+        parameters = inspect.signature(abort_all).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == "keep_cache"
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
+async def _abort_inflight_for_drain() -> int:
+    """Abort the requests still in flight when the drain grace expires.
+
+    Every loaded engine gets ``abort_all_requests(reason, error_code,
+    keep_cache=True)``: keep_cache stores the prompt-boundary snapshot, as
+    the client-cancel path does today, so a retry resumes near where it
+    stopped. One engine failing must not stop the others. Returns the count
+    the engines reported aborted.
+    """
+    pool_getter = _get_engine_pool
+    if not callable(pool_getter):
+        return 0
+    try:
+        pool = pool_getter()
+    except Exception:  # noqa: BLE001 — a drain must not fail on a lookup
+        logger.warning("Drain abort: engine pool unavailable", exc_info=True)
+        return 0
+    if pool is None:
+        return 0
+    try:
+        loaded = list(pool.get_loaded_model_ids())
+    except Exception:  # noqa: BLE001
+        logger.warning("Drain abort: loaded model list unavailable", exc_info=True)
+        loaded = []
+    aborted = 0
+    for model_id in loaded:
+        try:
+            entry = pool.get_entry(model_id)
+        except Exception:  # noqa: BLE001
+            entry = None
+        engine = getattr(entry, "engine", None) if entry is not None else None
+        abort_all = getattr(engine, "abort_all_requests", None)
+        if not callable(abort_all):
+            continue
+        kwargs = {"reason": _DRAIN_ABORT_REASON, "error_code": DRAIN_ERROR_CODE}
+        if _engine_abort_accepts_keep_cache(abort_all):
+            kwargs["keep_cache"] = True
+        try:
+            count = await abort_all(**kwargs)
+            aborted += int(count or 0)
+        except Exception:  # noqa: BLE001 — one engine must not stop the rest
+            logger.warning(
+                "Drain abort failed for model %s", model_id, exc_info=True
+            )
+    return aborted
+
+
+async def _drain_then_self_terminate(grace_seconds: float) -> None:
+    """Wait for the #202 drain, then take the existing SIGTERM seam.
+
+    Waits until the admitted inference count reaches zero or the grace
+    expires. At the grace the requests still in flight are aborted with the
+    typed ``server_draining`` reason so their clients learn why, given a
+    short settle to receive it, and then the same 0.5 s self-SIGTERM the
+    route used to schedule immediately is scheduled.
+    """
+    drain = get_drain()
+    try:
+        while True:
+            if drain.in_flight == 0:
+                logger.info(
+                    "Server drain complete: no in-flight inference requests remain"
+                )
+                break
+            remaining = drain.remaining_seconds()
+            if remaining <= 0:
+                drain.set_phase(PHASE_ABORTING)
+                logger.warning(
+                    "Server drain grace expired with %d request(s) in flight; "
+                    "aborting with %s",
+                    drain.in_flight,
+                    DRAIN_ERROR_CODE,
+                )
+                aborted = await _abort_inflight_for_drain()
+                logger.warning("Drain abort requested for %d request(s)", aborted)
+                settle_until = time.monotonic() + _DRAIN_ABORT_SETTLE_S
+                while drain.in_flight > 0 and time.monotonic() < settle_until:
+                    await asyncio.sleep(0.05)
+                break
+            await asyncio.sleep(min(0.1, remaining))
+    finally:
+        drain.clear_waiter()
+        _schedule_self_terminate(0.5)
+
+
 @router.post("/api/server/restart")
 async def restart_server(is_admin: bool = Depends(require_admin)):
-    """Trigger a server restart via the menubar supervisor.
+    """Trigger a server restart via the supervisor (#202).
 
-    The handler does not perform the restart itself — it returns 202 and
-    schedules ``os.kill(os.getpid(), SIGTERM)`` 500ms after the response
-    is queued. The menubar app's ``ServerManager._health_check_loop``
-    detects the process exit and respawns the server with a short
-    backoff (~5s).
+    The handler sets the process drain flag, returns 202, and a background
+    waiter schedules ``os.kill(os.getpid(), SIGTERM)`` only once the admitted
+    inference requests have finished or the drain grace
+    (``OMLX_RESTART_DRAIN_GRACE_S``, default 180 s) expires. While draining,
+    new inference requests get 503 + Retry-After with code
+    ``server_draining``; ``/health`` reports the state in ``drain``.
+    ``OMLX_RESTART_DRAIN_GRACE_S=0`` restores the pre-#202 behaviour
+    (SIGTERM 0.5 s after the response).
+
+    The supervisor (the menubar app or launchd) detects the process exit and
+    respawns it; the 202 carries the measured ``last_startup_seconds`` of
+    this process instead of a fabricated downtime estimate.
 
     Gated by the ``OMLX_SUPERVISED`` environment variable so plain
     ``omlx serve`` (no supervisor) returns 503 rather than killing the
@@ -5211,16 +5333,44 @@ async def restart_server(is_admin: bool = Depends(require_admin)):
             ),
         )
 
-    _schedule_self_terminate(0.5)
-    logger.warning("Server restart requested (supervisor=%s)", supervisor)
+    drain = get_drain()
+    grace_seconds = drain_grace_seconds()
+    if grace_seconds <= 0:
+        # Drain disabled: self-SIGTERM as before #202, bounded by uvicorn's
+        # graceful timeout.
+        logger.warning(
+            "Server restart requested (supervisor=%s); drain disabled "
+            "(OMLX_RESTART_DRAIN_GRACE_S=0)",
+            supervisor,
+        )
+        _schedule_self_terminate(0.5)
+    else:
+        snapshot = drain.begin(DRAIN_REASON_RESTART, grace_seconds)
+        if snapshot is not None:
+            logger.warning(
+                "Server restart requested (supervisor=%s); draining %d "
+                "in-flight request(s) for up to %.0f s",
+                supervisor,
+                snapshot["in_flight"],
+                grace_seconds,
+            )
+            task = asyncio.get_running_loop().create_task(
+                _drain_then_self_terminate(grace_seconds)
+            )
+            drain.attach_waiter(task)
+        else:
+            logger.info(
+                "Server restart requested again while already draining; "
+                "deadline unchanged"
+            )
 
-    # 5s backoff in ServerManager + ~1-2s startup = ~7s downtime budget.
     return JSONResponse(
         status_code=202,
         content={
             "status": "restarting",
             "supervisor": supervisor,
-            "expected_downtime_seconds": 7,
+            "drain": drain.snapshot(),
+            "last_startup_seconds": drain.startup_seconds,
         },
     )
 

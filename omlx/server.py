@@ -93,6 +93,7 @@ from .api.anthropic_utils import (
     create_message_stop_event,
     create_text_delta_event,
     create_thinking_delta_event,
+    format_sse_event,
     is_auto_mode_classifier_request,
     map_finish_reason_to_stop_reason,
     request_has_cache_control,
@@ -248,6 +249,15 @@ from .exceptions import (
     PrefillMemoryExceededError,
     RequestAbortedError,
     SchedulerQueueFullError,
+    ServerDrainingError,
+)
+from .serve_drain import (
+    DRAIN_ERROR_CODE,
+    PROCESS_STARTED_AT,
+    DrainGateMiddleware,
+    drain_error_content,
+    get_drain,
+    retry_after_seconds,
 )
 from .model_settings import (
     ModelSettings,
@@ -722,6 +732,9 @@ async def lifespan(app: FastAPI):
                 await _server_state.engine_pool.preload_pinned_models()
             finally:
                 _server_state.pinned_preload_complete = True
+                # #202: the measured time from process start to /health-ready
+                # — the restart 202 reports it as last_startup_seconds.
+                get_drain().record_startup_seconds(time.time() - PROCESS_STARTED_AT)
 
         preload_task = asyncio.create_task(_preload_pinned())
 
@@ -1138,6 +1151,35 @@ async def request_aborted_handler(request: FastAPIRequest, exc: RequestAbortedEr
     )
 
 
+@app.exception_handler(ServerDrainingError)
+async def server_draining_handler(
+    request: FastAPIRequest, exc: ServerDrainingError
+):
+    """Map a drain-deadline abort to HTTP 503 + Retry-After (#202).
+
+    Reachable while the response headers are not committed; once they are,
+    the generators carry the same ``server_draining`` code in-band instead.
+    503 is the retryable condition, and Retry-After covers the remaining
+    drain plus the measured startup and the supervisor respawn allowance.
+    """
+    retry_after = retry_after_seconds()
+    detail = str(exc) or "oMLX is restarting; retry shortly."
+    logger.warning(
+        "%s %s -> 503 (%s, Retry-After %d): %s",
+        request.method,
+        request.url.path,
+        DRAIN_ERROR_CODE,
+        retry_after,
+        detail,
+    )
+    content = drain_error_content(request.url.path, detail)
+    return JSONResponse(
+        status_code=503,
+        content=content,
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
 @app.exception_handler(SchedulerQueueFullError)
 async def scheduler_queue_full_handler(
     request: FastAPIRequest, exc: SchedulerQueueFullError
@@ -1207,6 +1249,11 @@ def _streaming_error_payload(e: Exception, context: str) -> dict:
     if isinstance(e, PrefillMemoryExceededError):
         logger.warning(f"{context} prefill rejected: {e}")
         return _prefill_memory_openai_error_body(e)
+    if isinstance(e, ServerDrainingError):
+        # #202: a drain-deadline abort on a stream whose 200 is already sent;
+        # keep the retryable code so the client can branch on it.
+        logger.warning(f"{context} aborted for restart: {e}")
+        return _openai_error_body(str(e), 503, code=DRAIN_ERROR_CODE)
     logger.error(f"Error during {context}: {e}")
     return {"error": {"message": str(e), "type": "server_error"}}
 
@@ -1510,6 +1557,10 @@ app.add_middleware(DebugRequestLoggingMiddleware)
 # Outermost so oversized bodies are rejected before any buffering below
 # (the debug middleware caches the whole textual body at trace level).
 app.add_middleware(RequestBodySizeLimitMiddleware)
+# Added last = outermost: a restart drain (#202) must refuse a new inference
+# request before the body is read or any handler runs, and count an admitted
+# one for the full ASGI call (a stream is in flight until its generator ends).
+app.add_middleware(DrainGateMiddleware)
 
 
 # =============================================================================
@@ -3532,6 +3583,12 @@ async def health(response: Response):
     Answers 503 with status "loading" while the startup pinned-model
     preload is still running: the port is already bound (liveness for
     watchdogs, #2184) but the server is not ready to serve those models.
+
+    Carries the restart drain state in ``drain`` (#202): ``active`` true,
+    ``in_flight`` the admitted inference requests still running, and the
+    grace deadline while the server is draining for a restart. HTTP 200 and
+    status "healthy" are unchanged during a drain — new inference requests
+    get 503 ``server_draining``, but the server itself is still serving.
     """
     mcp_info = None
     if _server_state.mcp_manager is not None:
@@ -3637,6 +3694,10 @@ async def health(response: Response):
         "prefill_helper_armed": armed_models,
         "prefill_helper_running": running_models,
         "mcp": mcp_info,
+        # #202: the restart drain state. Additive and cheap; status stays
+        # "healthy" and the code stays 200 while a drain is running, because
+        # the server is still serving the in-flight requests it admitted.
+        "drain": get_drain().snapshot(),
         "pid": os.getpid(),
     }
 
@@ -7953,6 +8014,21 @@ async def stream_anthropic_messages(
             yield create_error_event(
                 "invalid_request_error", _prefill_memory_error_detail(e)
             )
+        elif isinstance(e, ServerDrainingError):
+            # #202: the 200 is already sent; the error event carries the
+            # retryable code (Anthropic's error object is type+message).
+            logger.warning(f"Anthropic streaming aborted for restart: {e}")
+            yield format_sse_event(
+                "error",
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": str(e),
+                        "code": DRAIN_ERROR_CODE,
+                    },
+                },
+            )
         else:
             logger.error(f"Error during Anthropic streaming: {e}")
             yield create_error_event("api_error", str(e))
@@ -9956,6 +10032,10 @@ async def stream_responses_api(
                 "code": guard_body.get("omlx_code", "prefill_memory_exceeded"),
                 "message": guard_body["message"],
             }
+        elif isinstance(e, ServerDrainingError):
+            # #202: typed retryable code in response.failed (status is 200).
+            logger.warning(f"Responses API streaming aborted for restart: {e}")
+            failure_error = {"code": DRAIN_ERROR_CODE, "message": str(e)}
         else:
             logger.error(f"Error during Responses API streaming: {e}")
             failure_error = {"code": "server_error", "message": str(e)}

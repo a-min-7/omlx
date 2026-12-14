@@ -1711,11 +1711,13 @@ class BatchedEngine(BaseEngine):
         *,
         reason: str | None = None,
         error_code: str | None = None,
+        keep_cache: bool = False,
     ) -> int:
         """Abort all active requests without stopping the engine."""
         if self._engine and self._engine.engine:
             return await self._engine.engine.abort_all_requests(
                 reason=reason,
                 error_code=error_code,
+                keep_cache=keep_cache,
             )
         return 0
