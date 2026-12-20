@@ -1056,7 +1056,13 @@ class EngineCore:
         ceiling_label = f"{binding} ceiling" if binding != "effective" else "ceiling"
         for rid in request_ids:
             request = requests.get(rid)
-            self.scheduler.abort_request(rid, keep_cache=keep_cache)
+            # Pass keep_cache only when set: the upstream abort_request doubles
+            # accept the one-argument scheduler signature, and the scheduler's
+            # default is already False (memory-pressure callers).
+            if keep_cache:
+                self.scheduler.abort_request(rid, keep_cache=True)
+            else:
+                self.scheduler.abort_request(rid)
             collector = self._output_collectors.get(rid)
             if collector is not None:
                 phase = (
