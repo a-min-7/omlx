@@ -357,9 +357,10 @@ def test_indexer_row_budget_batches_and_concatenates(monkeypatch):
         following=0,
         capture=None,
     )
-    # 64 rows of a 4-head x 130-key float32/bf16 score buffer per call.
+    # 64 rows of the fixture's 2-head x 130-key bf16/fp32 score buffer per
+    # call, so the 130 query rows split into 64 + 64 + 2.
     monkeypatch.setattr(
-        mistral_model, "_INDEXER_DOT_BYTES", 6 * 64 * 130 * 4
+        mistral_model, "_INDEXER_DOT_BYTES", 6 * 64 * 130 * 2
     )
     stage = load_stage(FIXTURE / "model", 0, 3)
     split_boundary, split_state = stage.run(
