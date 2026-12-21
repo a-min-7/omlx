@@ -63,6 +63,7 @@ from omlx.scheduler import Scheduler, SchedulerConfig
 
 DSV41 = adapter_for("deepseek_v41")
 GLM = adapter_for("glm5_next")
+MISTRAL5 = adapter_for("mistral_large5")
 QWEN4 = adapter_for("qwen4_exp")
 MINIMAX = adapter_for("minimax_m3_vl")
 INKLING2 = adapter_for("inkling2")
@@ -1365,6 +1366,7 @@ def test_only_the_media_families_advertise_the_suffix():
     """The capability lives on the adapter the data hello reports."""
     assert adapter_for("qwen3_5_moe").supports_vlm_suffix is True
     assert adapter_for("qwen4_moe").supports_vlm_suffix is True
+    assert adapter_for("mistral_large5").supports_vlm_suffix is True
     assert not getattr(adapter_for("deepseek_v41"), "supports_vlm_suffix", False)
 
 
@@ -2543,6 +2545,187 @@ def test_qwen4_prefix_of_a_quantized_cache_sends_dequantized_rows():
 
 
 # ---------------------------------------------------------------------------
+# Mistral Large 5 / NemoChonk: GDP, sparse MQA and MoE on either side of the cut.
+# ---------------------------------------------------------------------------
+
+
+def _tiny_mistral_large5():
+    from omlx.patches.mistral_large5.config import ModelConfig, TextConfig
+    from omlx.patches.mistral_large5.model import Model
+
+    mx.random.seed(7)
+    text = TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        intermediate_size=128,
+        rms_norm_eps=1e-5,
+        layer_types=[
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+            "full_attention",
+            "linear_attention",
+        ],
+        ffn_layer_types=["dense", "moe", "none", "moe", "dense"],
+        index_topk_pattern=["D", "D", "F", "S", "D"],
+        num_hidden_layers=5,
+        num_residual_streams=3,
+        wide_residual_max_forget=0.1,
+        activation_tanh_clamp_scale=16.0,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_num_householder=3,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        moe_latent_size=32,
+        n_shared_experts=1,
+        routed_scaling_factor=3.16,
+        use_load_balancing_bias=True,
+        router_bias_space="score",
+        index_topk=4,
+        index_n_heads=2,
+        index_head_dim=16,
+        unemb_logits_in_fp32=True,
+    )
+    config = ModelConfig(text_config=text, vision_config=None, spatial_merge_size=2)
+    lm = Model(config).language_model
+    mx.eval(lm.parameters())
+    return lm
+
+
+def _mistral():
+    return _tiny_mistral_large5()
+
+
+def _mistral_contract():
+    """The tiny Mistral model with small random shifts in the norm/logit rows."""
+    lm = _mistral()
+    lm.apply(
+        lambda p: p + mx.random.uniform(-0.05, 0.05, p.shape)
+        if p.ndim == 1
+        else p
+    )
+    mx.eval(lm.parameters())
+    return lm
+
+
+def _mistral_state(cache):
+    out = []
+    for item in cache:
+        if hasattr(item, "cache"):
+            out += [a for a in item.cache if a is not None]
+        else:
+            kv, index = (item[0], item[1]) if hasattr(item, "caches") else (item, None)
+            if kv.keys is not None:
+                out += [
+                    kv.keys[..., : kv.offset, :],
+                    kv.values[..., : kv.offset, :],
+                ]
+            if index is not None and index.keys is not None:
+                out += [index.keys[..., : index.offset, :]]
+    return [np.asarray(a) for a in out]
+
+
+@pytest.mark.parametrize(
+    "k,prefix", [(1, 0), (2, 0), (3, 0), (4, 0), (2, 1), (3, 1)]
+)
+def test_mistral_split_matches_whole_model(k, prefix):
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 23)))
+    _split_matches(MISTRAL5, _mistral, ids, [9, 6, 8], k, prefix, _mistral_state)
+
+
+def test_mistral_shared_topk_crosses_the_cut_on_the_boundary():
+    host, helper = _mistral(), _mistral()
+    MISTRAL5.keep_first(helper, 3)
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 23)))
+    cache = host.make_cache()
+    host(ids[:, :9], cache=cache)
+    helper_cache = helper.make_cache()
+    MISTRAL5.load_prefix(helper_cache, MISTRAL5.prefix_state(cache, 3))
+    boundary, state = MISTRAL5.run_first(helper, helper_cache, ids[:, 9:15], 0, None)
+    assert "topk" in boundary
+    assert boundary["topk"].shape == (1, 6, 4)
+    # The shared-selection layer above the cut consumes the helper's top-k.
+    assert "2.ik" in state and "2.k" in state and "2.v" in state
+
+
+def test_mistral_helper_drops_the_head_and_mtp():
+    lm = _mistral()
+    lm.mtp = [lm.model.layers[-1]]
+    MISTRAL5.keep_first(lm, 3)
+    assert len(lm.model.layers) == 3
+    assert "lm_head" not in lm and "mtp" not in lm
+    assert "norm" not in lm.model and "wide_residual_readout" not in lm.model
+
+
+def test_mistral_helper_loads_only_its_layers(tmp_path):
+    source = _CONTRACT_DIR / "mistral_large5" / "model"
+    weights = mx.load(str(source / "model.safetensors"))
+    shutil.copy(source / "config.json", tmp_path / "config.json")
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    lm = MISTRAL5.load_first(str(tmp_path), 3)
+    assert len(lm.model.layers) == 3
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 12)))
+    host = _mistral_contract()
+    MISTRAL5.keep_first(host, 3)
+    got_b, got_s = MISTRAL5.run_first(lm, lm.make_cache(), ids, 0, None)
+    want_b, want_s = MISTRAL5.run_first(host, host.make_cache(), ids, 0, None)
+    for name in want_b:
+        np.testing.assert_array_equal(np.asarray(got_b[name]), np.asarray(want_b[name]))
+    assert sorted(got_s) == sorted(want_s)
+    for name in want_s:
+        np.testing.assert_array_equal(np.asarray(got_s[name]), np.asarray(want_s[name]))
+    # A missing tensor of a helper layer fails the load instead of staying zero.
+    broken = dict(weights)
+    del broken["language_model.model.layers.1.input_layernorm.weight"]
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), broken)
+    with pytest.raises(ValueError):
+        MISTRAL5.load_first(str(tmp_path), 2)
+
+
+def test_mistral_split_primes_the_mtp_head(monkeypatch):
+    import mlx.nn as nn
+
+    k = 3
+    host, helper = _mistral(), _mistral()
+    MISTRAL5.keep_first(helper, k)
+    host._omlx_mtp_decode_enabled = host._omlx_mtp_chain = True
+    host.mtp = nn.Module()
+    primed = []
+    monkeypatch.setattr(prompt_priming, "maybe_capture", lambda *a: primed.append(a))
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 23)))
+    reference = host.make_cache()
+    reference_normed = host.model(ids, cache=reference)
+    mx.eval(reference_normed)
+    cache = host.make_cache()
+    helper_cache = helper.make_cache()
+    chunks = _chunks(ids, [9, 6, 8])
+    normed_chunks = []
+    for chunk in chunks:
+        boundary, state = MISTRAL5.run_first(helper, helper_cache, chunk, 0, None)
+        out = MISTRAL5.run_rest(None, host, cache, chunk, k, boundary, state)
+        normed_chunks.append(out)
+        MISTRAL5.apply_state(cache, k, state)
+        MISTRAL5.finish_chunk(host, chunk, out, cache)
+    assert len(primed) == len(chunks)
+    for (lm, tokens, normed, primed_cache), chunk in zip(primed, chunks):
+        assert lm is host and primed_cache is cache
+        np.testing.assert_array_equal(np.asarray(tokens), np.asarray(chunk))
+        assert normed is not None
+    got = np.concatenate([np.asarray(x) for x in normed_chunks], axis=1)
+    np.testing.assert_allclose(
+        got, np.asarray(reference_normed), rtol=1e-5, atol=1e-5
+    )
+
+
+# ---------------------------------------------------------------------------
 # Qwen3.5: Gated DeltaNet and full-attention layers on either side of the cut.
 # ---------------------------------------------------------------------------
 
@@ -2735,6 +2918,7 @@ def test_only_a_model_that_gets_a_helper_has_an_adapter(tmp_path):
     # The other families keep their adapter on every engine. A family that
     # shares its adapter with a sibling gets its own instance (test below).
     assert adapter_for_model("qwen4-exp", "batched", path) is QWEN4
+    assert adapter_for_model("mistral_large5", "vlm", path) is MISTRAL5
     qwen4_moe = adapter_for_model("qwen4_moe", "vlm", path)
     assert qwen4_moe is not None and qwen4_moe is not QWEN4
     assert (QWEN4.model_type, qwen4_moe.model_type) == ("qwen4_exp", "qwen4_moe")
@@ -2882,6 +3066,13 @@ def test_inkling2_split_matches_whole_model(k, prefix):
     [
         (_tiny_glm5_next, _glm, GLM, 2, _glm_state),
         (_tiny_qwen4_exp, _qwen4, QWEN4, 1, _qwen4_state),
+        (
+            lambda: (_mistral(), SimpleNamespace(model_type="mistral_large5")),
+            _mistral,
+            MISTRAL5,
+            3,
+            _mistral_state,
+        ),
         (_tiny_qwen35, _qwen35, QWEN35, 4, _qwen35_state),
         (
             lambda: (_inkling2(), SimpleNamespace(model_type="inkling2")),
@@ -2891,7 +3082,7 @@ def test_inkling2_split_matches_whole_model(k, prefix):
             _inkling2_state,
         ),
     ],
-    ids=["glm", "qwen4", "qwen35", "inkling2"],
+    ids=["glm", "qwen4", "mistral5", "qwen35", "inkling2"],
 )
 def test_scheduler_family_helper_prefill_matches_local(
     factory, make, adapter, k, state_of
@@ -3060,6 +3251,7 @@ _CONTRACT_CASES = {
     "qwen3_5": (QWEN35, _qwen35_contract, 5, "language_model."),
     "qwen3_5_moe": (QWEN35, _qwen35_moe_contract, 2, "language_model."),
     "glm5_next": (GLM, _glm_contract, 3, "language_model."),
+    "mistral_large5": (MISTRAL5, lambda: _mistral_contract(), 3, "language_model."),
     "deepseek_v41": (DSV41, _dsv41_contract, 6, "language_model."),
     "inkling2": (INKLING2, _inkling2_contract, 7, ""),
 }

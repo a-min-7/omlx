@@ -8,6 +8,7 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.utils import tree_flatten
 
 from ..deepseek_v41.loading import _load_shard
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
@@ -46,9 +47,15 @@ def load(
     lazy: bool = False,
     load_mtp: bool = False,
     load_vision: bool = True,
+    keep_layers: int | None = None,
+    with_processor: bool = True,
     **kwargs: Any,
 ) -> tuple[Model, Any]:
-    """Load a converted Mistral Large 5 MLX checkpoint and its processor."""
+    """Load a converted Mistral Large 5 MLX checkpoint and its processor.
+
+    ``keep_layers`` keeps only the first layers (and the tensors a prefill
+    helper needs); ``with_processor`` skips the tokenizer and image processor.
+    """
     del kwargs
     model_path = Path(path)
     config_path = model_path / "config.json"
@@ -60,6 +67,10 @@ def load(
         config.vision_config = None
 
     model = Model(config)
+    if keep_layers is not None:
+        model.language_model.model.layers = model.language_model.model.layers[
+            :keep_layers
+        ]
 
     shards = sorted(model_path.glob("*.safetensors"))
     if not shards:
@@ -87,6 +98,20 @@ def load(
         model.language_model.attach_mtp()
 
     weights = model.sanitize(weights)
+    if keep_layers is not None:
+        # A helper holds only the first layers; the checkpoint files also carry
+        # the rest of the model. Quantized weights keep their metadata parts.
+        kept = {name for name, _ in tree_flatten(model.parameters())}
+        stems = {name.removesuffix(".weight") for name in kept}
+        weights = {
+            name: value
+            for name, value in weights.items()
+            if name in kept
+            or (
+                name.rsplit(".", 1)[-1] in ("scales", "biases")
+                and name.rsplit(".", 1)[0] in stems
+            )
+        }
     _quantize_model_for_weights(model, weights, config)
     model.load_weights(list(weights.items()), strict=True)
     if not lazy:
@@ -98,5 +123,9 @@ def load(
         depth_fixed=is_mtp_depth_fixed(),
     )
 
-    processor = load_processor(model_path, trust_remote_code=trust_remote_code)
+    processor = (
+        load_processor(model_path, trust_remote_code=trust_remote_code)
+        if with_processor
+        else None
+    )
     return model, processor

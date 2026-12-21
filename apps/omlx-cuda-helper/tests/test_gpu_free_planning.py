@@ -190,6 +190,7 @@ def test_every_families_planner_imports_without_mlx(tmp_path: Path) -> None:
         "glm5_next",
         "inkling2",
         "minimax_m3_vl",
+        "mistral_large5",
         "qwen3_5",
         "qwen3_5_moe",
         "qwen4_exp",
