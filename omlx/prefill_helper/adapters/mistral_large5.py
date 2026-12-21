@@ -37,6 +37,17 @@ def _is_linear(layer: Any) -> bool:
     return bool(getattr(layer, "is_linear_attention", False))
 
 
+def _needs_shared_topk(lm: Any, after: int) -> bool:
+    """Whether the first full-attention layer above the cut has no indexer."""
+    specs = getattr(getattr(lm, "model", None), "specs", None)
+    if not specs:
+        return True
+    for spec in specs[after:]:
+        if getattr(spec, "mixer_type", None) == "full_attention":
+            return not getattr(spec, "has_indexer", False)
+    return False
+
+
 def _offset(item: Any) -> int:
     if isinstance(item, ArraysCache):
         return 0
@@ -173,10 +184,13 @@ class MistralLarge5Adapter(StageAdapter):
         for i, item in enumerate(cache):
             state.update(_cache_state(i, item, before[i]))
         boundary: Arrays = {"h": streams}
-        if shared_topk is not None:
+        keep_topk = shared_topk is not None and _needs_shared_topk(
+            lm, len(_layers(lm))
+        )
+        if keep_topk:
             boundary["topk"] = shared_topk
         arrays = [boundary["h"], *state.values()]
-        if shared_topk is not None:
+        if keep_topk:
             arrays.append(shared_topk)
         mx.eval(arrays, list(capture.out.values()) if capture else [])
         return boundary, state

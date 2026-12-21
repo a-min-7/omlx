@@ -11,6 +11,7 @@ only on the last one.
 
 from __future__ import annotations
 
+from functools import cache
 from typing import Any
 
 import mlx.core as mx
@@ -23,7 +24,9 @@ from . import layer_specs
 _L2_EPS = 1e-6
 _SPARSE_MQA_MICRO_CHUNK = 16
 _SPARSE_MQA_BATCHED_ROWS = 64
-_INDEXER_ROWS = 128
+_SPARSE_MQA_BATCH_ROWS = 128
+# Host: 256 MiB of score elements per indexer call.
+_INDEXER_SCORE_ELEMENTS = 1 << 27
 
 
 class Config:
@@ -105,23 +108,63 @@ def _layer_norm(
     return mx.fast.layer_norm(x, weight, bias, eps)
 
 
+class _Compiled:
+    """A shapeless compiled op chain, falling back to the plain ops if the
+    backend cannot compile it."""
+
+    def __init__(self, fn):
+        self.raw = fn
+        self._fn = None
+        self._failed = False
+
+    def __call__(self, *args):
+        if self._fn is None and not self._failed:
+            try:
+                self._fn = mx.compile(self.raw, shapeless=True)
+            except Exception:
+                self._failed = True
+        if self._fn is not None:
+            try:
+                return self._fn(*args)
+            except Exception:
+                self._failed = True
+                self._fn = None
+        return self.raw(*args)
+
+
+@cache
+def _clamped_relu2_fn(clamp_scale: float):
+    def fn(x: mx.array) -> mx.array:
+        clamped = (clamp_scale * mx.tanh(x.astype(mx.float32) / clamp_scale)).astype(
+            x.dtype
+        )
+        relu = mx.maximum(clamped, 0)
+        return relu * relu
+
+    return _Compiled(fn)
+
+
 def _clamped_relu2(x: mx.array, clamp_scale: float) -> mx.array:
-    clamped = (clamp_scale * mx.tanh(x.astype(mx.float32) / clamp_scale)).astype(
-        x.dtype
-    )
-    relu = mx.maximum(clamped, 0)
-    return relu * relu
+    return _clamped_relu2_fn(clamp_scale)(x)
+
+
+@cache
+def _wide_read_fn():
+    def fn(streams: mx.array, logit: mx.array) -> mx.array:
+        factors = mx.sigmoid(logit.astype(mx.float32)).astype(streams.dtype)
+        return mx.sum(
+            streams.astype(mx.float32)
+            * factors.astype(mx.float32)[None, None, :, None],
+            axis=-2,
+        ).astype(streams.dtype)
+
+    return _Compiled(fn)
 
 
 def _wide_read(
     streams: mx.array, logit: mx.array, weight: mx.array, eps: float
 ) -> mx.array:
-    factors = mx.sigmoid(logit.astype(mx.float32)).astype(streams.dtype)
-    mix = mx.sum(
-        streams.astype(mx.float32)
-        * factors.astype(mx.float32)[None, None, :, None],
-        axis=-2,
-    ).astype(streams.dtype)
+    mix = _wide_read_fn()(streams, logit)
     return _rms_norm(mix, weight, eps)
 
 
@@ -139,6 +182,27 @@ def _wide_read2(
     )
 
 
+@cache
+def _wide_write_fn(max_forget: float):
+    def fn(
+        streams: mx.array,
+        update: mx.array,
+        write_logit: mx.array,
+        retention_logit: mx.array,
+    ) -> mx.array:
+        write_w = 2.0 * mx.sigmoid(write_logit.astype(mx.float32))
+        retention = 1.0 - max_forget * mx.sigmoid(
+            -retention_logit.astype(mx.float32)
+        )
+        out = (
+            streams.astype(mx.float32) * retention[None, None, :, None]
+            + update.astype(mx.float32)[:, :, None, :] * write_w[None, None, :, None]
+        )
+        return out.astype(streams.dtype)
+
+    return _Compiled(fn)
+
+
 def _wide_write(
     streams: mx.array,
     update: mx.array,
@@ -146,13 +210,7 @@ def _wide_write(
     retention_logit: mx.array,
     max_forget: float,
 ) -> mx.array:
-    write_w = 2.0 * mx.sigmoid(write_logit.astype(mx.float32))
-    retention = 1.0 - max_forget * mx.sigmoid(-retention_logit.astype(mx.float32))
-    out = (
-        streams.astype(mx.float32) * retention[None, None, :, None]
-        + update.astype(mx.float32)[:, :, None, :] * write_w[None, None, :, None]
-    )
-    return out.astype(streams.dtype)
+    return _wide_write_fn(max_forget)(streams, update, write_logit, retention_logit)
 
 
 def _causal_conv(x: mx.array, taps: mx.array) -> mx.array:
@@ -164,6 +222,24 @@ def _causal_conv(x: mx.array, taps: mx.array) -> mx.array:
     return acc.astype(x.dtype)
 
 
+@cache
+def _gdp_gates_fn(lower_bound: float | None):
+    def fn(
+        decay: mx.array,
+        beta_logits: mx.array,
+        a_log: mx.array,
+        dt_bias: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        log_decay = -mx.exp(a_log.astype(mx.float32)) * nn.softplus(
+            decay.astype(mx.float32) + dt_bias.astype(mx.float32)
+        )
+        if lower_bound is not None:
+            log_decay = mx.maximum(log_decay, lower_bound)
+        return mx.exp(log_decay), mx.sigmoid(beta_logits.astype(mx.float32))
+
+    return _Compiled(fn)
+
+
 def _gdp_gates(
     decay: mx.array,
     beta_logits: mx.array,
@@ -171,12 +247,7 @@ def _gdp_gates(
     dt_bias: mx.array,
     lower_bound: float | None,
 ) -> tuple[mx.array, mx.array]:
-    log_decay = -mx.exp(a_log.astype(mx.float32)) * nn.softplus(
-        decay.astype(mx.float32) + dt_bias.astype(mx.float32)
-    )
-    if lower_bound is not None:
-        log_decay = mx.maximum(log_decay, lower_bound)
-    return mx.exp(log_decay), mx.sigmoid(beta_logits.astype(mx.float32))
+    return _gdp_gates_fn(lower_bound)(decay, beta_logits, a_log, dt_bias)
 
 
 def _gdp_recurrence(
@@ -223,9 +294,26 @@ def _gdp_recurrence(
         if state is None
         else state.astype(mx.float32)
     )
+    # MLX's fused GatedDeltaUpdate kernel covers Dk = Dv = 128 only; other
+    # shapes fall back to the slow generic path (on CUDA and Metal). Padding
+    # the value rows with zeros reaches the fused kernel with the same result:
+    # zero value rows stay zero and do not affect the other rows.
+    pad = 128 - value_dim if key_dim == 128 and 0 < value_dim < 128 else 0
+    if pad:
+        vv = mx.concatenate(
+            [vv, mx.zeros((batch, seq * steps, heads, pad), dtype=vv.dtype)],
+            axis=-1,
+        )
+        initial = mx.concatenate(
+            [initial, mx.zeros((batch, heads, pad, key_dim), dtype=mx.float32)],
+            axis=-2,
+        )
     y, final = mx.fast.gated_delta_update(
         queries, kk, vv, gamma, beta_flat, initial
     )
+    if pad:
+        y = y[..., :value_dim]
+        final = final[..., :value_dim, :]
     y = y.reshape(batch, seq, steps, heads, value_dim)[:, :, steps - 1]
     if mask is not None:
         y = mx.where(mask[:, :, None, None], y, mx.zeros_like(y))
@@ -418,6 +506,20 @@ class FullCache:
             self.index_keys = index
 
 
+@cache
+def _indexer_heads_fn():
+    def fn(dots: mx.array, weights: mx.array) -> mx.array:
+        return mx.sum(
+            mx.maximum(dots.astype(mx.float32), 0.0) * weights[..., None], axis=1
+        )
+
+    return _Compiled(fn)
+
+
+def _indexer_heads(dots: mx.array, weights: mx.array) -> mx.array:
+    return _indexer_heads_fn()(dots, weights)
+
+
 class Indexer:
     """NoPE DSA lightning indexer."""
 
@@ -457,10 +559,8 @@ class Indexer:
         batch, length, heads, dim = q_chunk.shape
         kv_len = k.shape[2]
         q_h = q_chunk.transpose(0, 2, 1, 3)
-        dots = mx.matmul(q_h, k.swapaxes(-1, -2)).astype(mx.float32)
-        scores = mx.sum(
-            mx.maximum(dots, 0.0) * weights.transpose(0, 2, 1)[..., None], axis=1
-        )
+        dots = mx.matmul(q_h, k.swapaxes(-1, -2))
+        scores = _indexer_heads(dots, weights.transpose(0, 2, 1))
         q_pos = mx.arange(q_offset, q_offset + length, dtype=mx.int32)[None, :, None]
         k_pos = mx.arange(kv_len, dtype=mx.int32)[None, None, :]
         causal = k_pos <= q_pos
@@ -497,9 +597,10 @@ class Indexer:
         if self.topk >= kv_len:
             return None
         offset = kv_len - q_len
+        rows = max(64, (_INDEXER_SCORE_ELEMENTS // max(kv_len, 1) // 64) * 64)
         picks = []
-        for lo in range(0, q_len, _INDEXER_ROWS):
-            hi = min(q_len, lo + _INDEXER_ROWS)
+        for lo in range(0, q_len, rows):
+            hi = min(q_len, lo + rows)
             scores = self._score_chunk(
                 q[:, lo:hi], k, weights[:, lo:hi], offset + lo, None
             )
@@ -584,8 +685,13 @@ class SparseMQAAttention:
         k_flat = keys.squeeze(1)
         v_flat = values.squeeze(1)
         topk = topk_idx.shape[-1]
-        for start in range(0, q_len, _SPARSE_MQA_MICRO_CHUNK):
-            end = min(start + _SPARSE_MQA_MICRO_CHUNK, q_len)
+        step = (
+            _SPARSE_MQA_BATCH_ROWS
+            if q_len >= _SPARSE_MQA_BATCHED_ROWS
+            else _SPARSE_MQA_MICRO_CHUNK
+        )
+        for start in range(0, q_len, step):
+            end = min(start + step, q_len)
             chunk_len = end - start
             q_c = queries[:, :, start:end, :].transpose(0, 2, 1, 3)
             idx_c = topk_idx[:, start:end, :]
@@ -776,7 +882,16 @@ class MoE:
         hidden = self.w1(rows, ids)
         hidden = _clamped_relu2(hidden, self.clamp_scale)
         out = self.w2(hidden, ids).reshape(-1, latent)
-        out = out[mx.argsort(order)].reshape(batch, length, top_k, latent)
+        if order.size >= 4096:
+            inverse = mx.put_along_axis(
+                mx.zeros_like(order),
+                order,
+                mx.arange(order.size, dtype=order.dtype),
+                axis=0,
+            )
+        else:
+            inverse = mx.argsort(order)
+        out = out[inverse].reshape(batch, length, top_k, latent)
         scores = weights.astype(out.dtype)
         return mx.sum(out * scores[..., None], axis=-2)
 

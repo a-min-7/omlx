@@ -2549,7 +2549,7 @@ def test_qwen4_prefix_of_a_quantized_cache_sends_dequantized_rows():
 # ---------------------------------------------------------------------------
 
 
-def _tiny_mistral_large5():
+def _tiny_mistral_large5(index_topk_pattern=None):
     from omlx.patches.mistral_large5.config import ModelConfig, TextConfig
     from omlx.patches.mistral_large5.model import Model
 
@@ -2570,7 +2570,7 @@ def _tiny_mistral_large5():
             "linear_attention",
         ],
         ffn_layer_types=["dense", "moe", "none", "moe", "dense"],
-        index_topk_pattern=["D", "D", "F", "S", "D"],
+        index_topk_pattern=index_topk_pattern or ["D", "D", "F", "S", "D"],
         num_hidden_layers=5,
         num_residual_streams=3,
         wide_residual_max_forget=0.1,
@@ -2654,6 +2654,24 @@ def test_mistral_shared_topk_crosses_the_cut_on_the_boundary():
     assert boundary["topk"].shape == (1, 6, 4)
     # The shared-selection layer above the cut consumes the helper's top-k.
     assert "2.ik" in state and "2.k" in state and "2.v" in state
+
+
+def test_mistral_omits_an_unneeded_shared_topk_boundary():
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 23)))
+    # The next full-attention layer owns its indexer: no shared top-k needed.
+    helper = _tiny_mistral_large5(["D", "D", "F", "F", "D"])
+    MISTRAL5.keep_first(helper, 3)
+    boundary, _ = MISTRAL5.run_first(helper, helper.make_cache(), ids[:, :9], 0, None)
+    assert "topk" not in boundary
+    _split_matches(
+        MISTRAL5,
+        lambda: _tiny_mistral_large5(["D", "D", "F", "F", "D"]),
+        ids,
+        [9, 6, 8],
+        3,
+        0,
+        _mistral_state,
+    )
 
 
 def test_mistral_helper_drops_the_head_and_mtp():

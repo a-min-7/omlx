@@ -68,6 +68,16 @@ def parse_hybrid_layer_pattern(pattern: str) -> tuple[list[str], list[str]]:
     return mixers, ffns
 
 
+def needs_shared_topk(
+    specs: list[tuple[str, str, bool, bool]], after: int
+) -> bool:
+    """Whether the first full-attention layer above ``after`` lacks an indexer."""
+    for mixer, _ffn, _sparse, has_indexer in specs[after:]:
+        if mixer == "full_attention":
+            return not has_indexer
+    return False
+
+
 def layer_specs(
     text: dict[str, Any],
 ) -> list[tuple[str, str, bool, bool]]:

@@ -167,6 +167,197 @@ def test_plan_counts_only_what_a_stage_loads():
     assert not mistral_large5.resident("language_model.mtp.layers.0.x")
 
 
+def test_stage_omits_unneeded_shared_topk_and_matches_its_reference(tmp_path):
+    import shutil
+
+    from omlx_cuda_helper.families.mistral_large5 import model as mistral_model
+
+    source = FIXTURE / "model"
+    shutil.copy(source / "model.safetensors", tmp_path / "model.safetensors")
+    config = json.loads((source / "config.json").read_text())
+    # All full-attention layers own their indexer: the next full layer above
+    # a cut at 3 does not need a shared top-k array.
+    config["text_config"]["index_topk_pattern"] = ["D", "D", "F", "F", "D"]
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    meta, _ = _case()
+    tokens = np.asarray(meta["ids"][:9], dtype=np.int32)
+    stage = load_stage(tmp_path, 0, 3)
+    boundary, _ = stage.run(
+        stage.new_job(3),
+        start=0,
+        tokens=tokens,
+        boundary=None,
+        inputs={},
+        following=0,
+        capture=None,
+    )
+    assert "topk" not in boundary
+
+    # A chunk longer than the micro-chunk size takes the batched sparse path
+    # with 128-row groups; it must match the 16-row reference exactly.
+    long_tokens = np.random.default_rng(5).integers(3, 58, 130).astype(np.int32)
+    stage = load_stage(FIXTURE / "model", 0, 3)
+    first_boundary, first_state = stage.run(
+        stage.new_job(3),
+        start=0,
+        tokens=long_tokens,
+        boundary=None,
+        inputs={},
+        following=0,
+        capture=None,
+    )
+    original = mistral_model._SPARSE_MQA_BATCH_ROWS
+    mistral_model._SPARSE_MQA_BATCH_ROWS = 16
+    try:
+        stage = load_stage(FIXTURE / "model", 0, 3)
+        second_boundary, second_state = stage.run(
+            stage.new_job(3),
+            start=0,
+            tokens=long_tokens,
+            boundary=None,
+            inputs={},
+            following=0,
+            capture=None,
+        )
+    finally:
+        mistral_model._SPARSE_MQA_BATCH_ROWS = original
+    np.testing.assert_allclose(
+        first_boundary["h"][0], second_boundary["h"][0], rtol=1e-5, atol=1e-5
+    )
+    for name in first_state:
+        a, b = first_state[name][0], second_state[name][0]
+        if a.dtype.kind == "f":
+            np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5, err_msg=name)
+        else:
+            np.testing.assert_array_equal(a, b, err_msg=name)
+
+
+def test_compiled_hot_ops_match_their_reference():
+    from omlx_cuda_helper.families.mistral_large5.model import (
+        _clamped_relu2,
+        _gdp_gates,
+        _wide_read2,
+        _wide_write,
+    )
+
+    mx.random.seed(2)
+    streams = mx.random.normal((1, 17, 3, 32)).astype(mx.bfloat16)
+    update = mx.random.normal((1, 17, 32)).astype(mx.bfloat16)
+    logit = mx.random.normal((3,)).astype(mx.float32)
+    weight = mx.random.normal((32,)).astype(mx.bfloat16)
+    read1, read2 = _wide_read2(streams, logit, weight, logit * 0.5, weight, 1e-5)
+    mixed = _wide_write(streams, update, logit, logit * 0.25, 0.1)
+    x = (mx.random.normal((32, 1, 64)) * 8).astype(mx.bfloat16)
+    clamped = _clamped_relu2(x, 16.0)
+    decay = mx.random.normal((1, 17, 4)).astype(mx.float32)
+    beta_logits = mx.random.normal((1, 17, 4, 3)).astype(mx.float32)
+    a_log = mx.random.normal((4,)).astype(mx.float32)
+    dt_bias = mx.random.normal((4,)).astype(mx.float32)
+    g, beta = _gdp_gates(decay, beta_logits, a_log, dt_bias, -1.0)
+    # Reference chains, written out without the compiled helpers.
+    factors = mx.sigmoid(logit.astype(mx.float32)).astype(mx.bfloat16)
+    mix = mx.sum(
+        streams.astype(mx.float32)
+        * factors.astype(mx.float32)[None, None, :, None],
+        axis=-2,
+    ).astype(mx.bfloat16)
+    want_read = mx.fast.rms_norm(mix, weight, 1e-5)
+    want_mixed = (
+        streams.astype(mx.float32)
+        * (1 - 0.1 * mx.sigmoid(-(logit * 0.25).astype(mx.float32)))[
+            None, None, :, None
+        ]
+        + update.astype(mx.float32)[:, :, None, :]
+        * (2 * mx.sigmoid(logit.astype(mx.float32)))[None, None, :, None]
+    ).astype(mx.bfloat16)
+    relu = mx.maximum(
+        (16 * mx.tanh(x.astype(mx.float32) / 16)).astype(mx.bfloat16), 0
+    )
+    want_clamped = relu * relu
+    want_log_decay = mx.maximum(
+        -mx.exp(a_log.astype(mx.float32))
+        * mx.log1p(mx.exp(decay + dt_bias.astype(mx.float32))),
+        -1.0,
+    )
+    mx.eval(read1, read2, mixed, clamped, g, beta)
+    assert mx.allclose(
+        read1.astype(mx.float32), want_read.astype(mx.float32), rtol=1e-5, atol=1e-5
+    ).item()
+    assert mx.allclose(
+        mixed.astype(mx.float32), want_mixed.astype(mx.float32), rtol=1e-5, atol=1e-5
+    ).item()
+    assert mx.allclose(
+        clamped.astype(mx.float32),
+        want_clamped.astype(mx.float32),
+        rtol=1e-5,
+        atol=1e-5,
+    ).item()
+    assert mx.allclose(
+        g, mx.exp(want_log_decay), rtol=1e-5, atol=1e-5
+    ).item()
+    assert mx.allclose(
+        beta, mx.sigmoid(beta_logits.astype(mx.float32)), rtol=1e-5, atol=1e-5
+    ).item()
+
+
+def test_gdp_recurrence_pads_the_value_dim_to_the_fused_kernel():
+    from omlx_cuda_helper.families.mistral_large5.model import _gdp_recurrence
+
+    mx.random.seed(4)
+    batch, length, heads, steps, key_dim, value_dim = 1, 4, 2, 3, 128, 64
+    q = mx.random.normal((batch, length, heads, key_dim)).astype(mx.bfloat16)
+    k = (
+        mx.random.normal((batch, length, heads, steps, key_dim)) * 0.05
+    ).astype(mx.bfloat16)
+    v = (
+        mx.random.normal((batch, length, heads, steps, value_dim)) * 0.05
+    ).astype(mx.bfloat16)
+    g = (0.8 + 0.1 * mx.random.uniform(shape=(batch, length, heads))).astype(
+        mx.float32
+    )
+    beta = (
+        0.2 + 0.5 * mx.random.uniform(shape=(batch, length, heads, steps))
+    ).astype(mx.float32)
+    y, state = _gdp_recurrence(q, k, v, g, beta)
+    mx.eval(y, state)
+    # Reference recurrence, written out per token and Householder step.
+    scale = key_dim**-0.5
+    qf = q.astype(mx.float32)
+    qf = qf * mx.rsqrt(mx.sum(qf * qf, axis=-1, keepdims=True) + 1e-6) * scale
+    kf = k.astype(mx.float32)
+    kf = kf * mx.rsqrt(mx.sum(kf * kf, axis=-1, keepdims=True) + 1e-6)
+    vf = v.astype(mx.float32)
+    s = mx.zeros((batch, heads, value_dim, key_dim), dtype=mx.float32)
+    ys = []
+    for t in range(length):
+        s = s * g[:, t, :, None, None]
+        for m in range(steps):
+            pred = mx.sum(s * kf[:, t, :, m, None, :], axis=-1)
+            delta = beta[:, t, :, m, None] * (vf[:, t, :, m] - pred)
+            s = s + delta[:, :, :, None] * kf[:, t, :, m, None, :]
+        ys.append(mx.sum(s * qf[:, t, :, None, :], axis=-1))
+    want_y = mx.stack(ys, axis=1)
+    assert y.shape == (batch, length, heads, value_dim)
+    assert state.shape == (batch, heads, value_dim, key_dim)
+    assert float(mx.max(mx.abs(y.astype(mx.float32) - want_y))) < 2e-3
+    assert float(mx.max(mx.abs(state - s))) < 2e-3
+
+
+def test_needs_shared_topk_follows_the_first_full_layer():
+    assert not mistral_large5.needs_shared_topk(
+        mistral_large5.layer_specs({"layer_types": ["full_attention"], "ffn_layer_types": ["none"], "index_topk": 4, "index_topk_pattern": ["F"]}),
+        1,
+    )
+    assert mistral_large5.needs_shared_topk(
+        mistral_large5.layer_specs({"layer_types": ["full_attention"], "ffn_layer_types": ["none"], "index_topk": 4, "index_topk_pattern": ["S"]}),
+        0,
+    )
+    assert not mistral_large5.needs_shared_topk(
+        mistral_large5.layer_specs({"layer_types": ["linear_attention"], "ffn_layer_types": ["dense"], "index_topk": 4}),
+        0,
+    )
+
+
 def test_layer_specs_parse_the_nemochonk_pattern():
     text = {
         "hybrid_layer_pattern": (

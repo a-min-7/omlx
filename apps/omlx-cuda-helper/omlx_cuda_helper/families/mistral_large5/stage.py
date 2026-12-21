@@ -19,7 +19,7 @@ import numpy as np
 from ... import checkpoint, tensors
 from ...tensors import from_host, load, peak_bytes, to_host
 from ...wire import HostArray
-from . import text_config
+from . import needs_shared_topk, text_config
 from .model import Config, Layer
 
 Arrays = dict[str, HostArray]
@@ -222,13 +222,15 @@ class Stage:
             index = layer.index
             appended = cache.appended_state()
             arrays = [h, *cache.arrays(), *appended.values()]
-            if shared_topk is not None:
-                arrays.append(shared_topk)
             mx.eval(arrays)
             for slot, value in appended.items():
                 state[f"{index}.{slot}"] = to_host(value)
         out["h"] = to_host(h)
-        if shared_topk is not None:
+        if (
+            job
+            and shared_topk is not None
+            and needs_shared_topk(self.cfg.specs, self.first + len(job))
+        ):
             out["topk"] = to_host(shared_topk)
         return out, state
 
