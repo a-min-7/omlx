@@ -343,6 +343,71 @@ def test_gdp_recurrence_pads_the_value_dim_to_the_fused_kernel():
     assert float(mx.max(mx.abs(state - s))) < 2e-3
 
 
+def test_indexer_row_budget_batches_and_concatenates(monkeypatch):
+    from omlx_cuda_helper.families.mistral_large5 import model as mistral_model
+
+    tokens = np.random.default_rng(5).integers(3, 58, 130).astype(np.int32)
+    stage = load_stage(FIXTURE / "model", 0, 3)
+    reference_boundary, reference_state = stage.run(
+        stage.new_job(3),
+        start=0,
+        tokens=tokens,
+        boundary=None,
+        inputs={},
+        following=0,
+        capture=None,
+    )
+    # 64 rows of a 4-head x 130-key float32/bf16 score buffer per call.
+    monkeypatch.setattr(
+        mistral_model, "_INDEXER_DOT_BYTES", 6 * 64 * 130 * 4
+    )
+    stage = load_stage(FIXTURE / "model", 0, 3)
+    split_boundary, split_state = stage.run(
+        stage.new_job(3),
+        start=0,
+        tokens=tokens,
+        boundary=None,
+        inputs={},
+        following=0,
+        capture=None,
+    )
+    np.testing.assert_array_equal(split_boundary["h"][0], reference_boundary["h"][0])
+    for name in reference_state:
+        a, b = reference_state[name][0], split_state[name][0]
+        if a.dtype.kind == "f":
+            np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5, err_msg=name)
+        else:
+            np.testing.assert_array_equal(a, b, err_msg=name)
+
+
+def test_compiled_ops_fall_back_when_compile_is_unavailable(monkeypatch):
+    from omlx_cuda_helper.families.mistral_large5 import model as mistral_model
+
+    def raw(x):
+        return x + 1
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("no compile")
+
+    monkeypatch.setattr(mistral_model.mx, "compile", boom)
+    x = mx.array([1.0, 2.0])
+    helper = mistral_model._Compiled(raw)
+    y = helper(x)
+    mx.eval(y)
+    assert np.array_equal(np.asarray(y), np.asarray(x + 1))
+    assert helper._failed
+
+    def failing_compiled(*args, **kwargs):
+        return lambda value: (_ for _ in ()).throw(RuntimeError("backend"))
+
+    monkeypatch.setattr(mistral_model.mx, "compile", failing_compiled)
+    helper = mistral_model._Compiled(raw)
+    y = helper(x)
+    mx.eval(y)
+    assert np.array_equal(np.asarray(y), np.asarray(x + 1))
+    assert helper._failed
+
+
 def test_needs_shared_topk_follows_the_first_full_layer():
     assert not mistral_large5.needs_shared_topk(
         mistral_large5.layer_specs({"layer_types": ["full_attention"], "ffn_layer_types": ["none"], "index_topk": 4, "index_topk_pattern": ["F"]}),

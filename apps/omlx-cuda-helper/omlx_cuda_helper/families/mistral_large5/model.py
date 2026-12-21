@@ -25,8 +25,10 @@ _L2_EPS = 1e-6
 _SPARSE_MQA_MICRO_CHUNK = 16
 _SPARSE_MQA_BATCHED_ROWS = 64
 _SPARSE_MQA_BATCH_ROWS = 128
-# Host: 256 MiB of score elements per indexer call.
-_INDEXER_SCORE_ELEMENTS = 1 << 27
+# Bytes of dot products per indexer call. The host caps the head-summed
+# [rows, kv] bf16 scores at 256 MiB; here dots has n_heads rows and a float32
+# head-sum copy, so budget 2 + 4 bytes per dot element.
+_INDEXER_DOT_BYTES = 256 << 20
 
 
 class Config:
@@ -597,7 +599,10 @@ class Indexer:
         if self.topk >= kv_len:
             return None
         offset = kv_len - q_len
-        rows = max(64, (_INDEXER_SCORE_ELEMENTS // max(kv_len, 1) // 64) * 64)
+        elements = _INDEXER_DOT_BYTES // 6
+        rows = max(
+            64, elements // max(kv_len * self.n_heads, 1) // 64 * 64
+        )
         picks = []
         for lo in range(0, q_len, rows):
             hi = min(q_len, lo + rows)
