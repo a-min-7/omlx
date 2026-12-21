@@ -2690,6 +2690,40 @@ def test_mistral_helper_loads_only_its_layers(tmp_path):
         MISTRAL5.load_first(str(tmp_path), 2)
 
 
+def test_mistral_helper_loads_from_copied_shards_without_nonresident_weights(tmp_path):
+    source = _CONTRACT_DIR / "mistral_large5" / "model"
+    weights = mx.load(str(source / "model.safetensors"))
+    held, other = {}, {}
+    for name, value in weights.items():
+        layer = None
+        if ".layers." in name:
+            layer = int(name.split(".layers.", 1)[1].split(".", 1)[0])
+        if (layer is not None and layer < 3) or ".embed_tokens." in name:
+            held[name] = value
+        else:
+            other[name] = value
+    shutil.copy(source / "config.json", tmp_path / "config.json")
+    mx.save_safetensors(str(tmp_path / "model-a.safetensors"), held)
+    mx.save_safetensors(str(tmp_path / "model-b.safetensors"), other)
+    weight_map = {
+        **{name: "model-a.safetensors" for name in held},
+        **{name: "model-b.safetensors" for name in other},
+    }
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map})
+    )
+    # The helper Mac is copied only the shard holding its resident tensors.
+    assert MISTRAL5.weight_files(str(tmp_path), 3) == {"model-a.safetensors"}
+    (tmp_path / "model-b.safetensors").unlink()
+    lm = MISTRAL5.load_first(str(tmp_path), 3)
+    assert len(lm.model.layers) == 3
+    assert "lm_head" not in lm and "norm" not in lm.model
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 12)))
+    boundary, state = MISTRAL5.run_first(lm, lm.make_cache(), ids, 0, None)
+    assert boundary["h"].shape == (1, 12, 3, 64)
+    assert "2.ik" in state
+
+
 def test_mistral_split_primes_the_mtp_head(monkeypatch):
     import mlx.nn as nn
 

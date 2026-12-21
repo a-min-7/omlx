@@ -68,9 +68,17 @@ def load(
 
     model = Model(config)
     if keep_layers is not None:
-        model.language_model.model.layers = model.language_model.model.layers[
-            :keep_layers
-        ]
+        # A prefill helper holds the embedding and the first layers only; the
+        # head, final norm/readout and MTP module stay on the host and their
+        # weight files may not have been copied to the helper Mac.
+        lm = model.language_model
+        lm.model.layers = lm.model.layers[:keep_layers]
+        for name in ("lm_head", "mtp"):
+            if name in lm:
+                del lm[name]
+        for name in ("norm", "wide_residual_readout"):
+            if name in lm.model:
+                del lm.model[name]
 
     shards = sorted(model_path.glob("*.safetensors"))
     if not shards:

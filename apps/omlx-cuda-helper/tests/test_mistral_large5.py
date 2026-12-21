@@ -118,8 +118,8 @@ def test_two_stages_match_one_stage(cut):
             for first, last in zip(bounds, bounds[1:])
         ]
         jobs = [stage.new_job(stage.last - stage.first) for stage in stages]
-        boundary = None
         for tokens in chunks:
+            boundary = None
             state = {}
             for stage, job in zip(stages, jobs):
                 boundary, own = stage.run(
